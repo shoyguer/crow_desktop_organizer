@@ -503,6 +503,15 @@ impl App {
         if ok && c.WorkingSetSize > 1 << 20 {
             self.on_idle();
         }
+        // just in case, push back any folder that ended up over an app
+        if !self.topmost && !self.g.on_top && self.drag_src.is_none() && !self.is_ours(unsafe { GetForegroundWindow() }) {
+            for w in &self.wins {
+                let resting = !w.animating() && !(w.cfg.mode == Mode::Hover && w.target != 0.0);
+                if resting && desk::covers_apps(w.hwnd, &|x| self.is_ours(x)) {
+                    self.sink(w.hwnd);
+                }
+            }
+        }
         // this wakeup should not schedule another trim by itself
         self.trimmed = true;
     }
