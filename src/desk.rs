@@ -1,7 +1,6 @@
 //! Keeps our windows on the desktop layer, right above the window that hosts
-//! the desktop icons and below every normal app window. When the desktop itself
-//! gets focus (Win+D or a click on the wallpaper) the folders move to the top so
-//! they stay visible, and they go back down as soon as an app gets focus.
+//! the desktop icons and below every normal app window. On Win+D they move to
+//! the top so they stay visible, and go back down when an app gets focus.
 
 use crate::ffi::*;
 use crate::util::*;
@@ -61,6 +60,41 @@ pub fn icon_grid() -> Option<(i32, i32)> {
 
 pub fn is_desktop(h: HWND) -> bool {
     h != 0 && (class_is(h, w!("WorkerW")) || class_is(h, w!("Progman")))
+}
+
+/// A visible app window on this virtual desktop.
+fn is_app_window(h: HWND) -> bool {
+    unsafe {
+        if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+            return false;
+        }
+        if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0 {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(h, 14 /*DWMWA_CLOAKED*/, &mut cloaked as *mut u32 as _, 4) >= 0 && cloaked != 0 {
+            return false;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r);
+        r.right > r.left && r.bottom > r.top && !is_desktop(h)
+    }
+}
+
+/// Is there an app window between `h` and the desktop host? For the desktop
+/// itself that means Win+D.
+pub fn covers_apps(h: HWND, ours: &dyn Fn(HWND) -> bool) -> bool {
+    unsafe {
+        let host = host();
+        let mut w = GetWindow(h, GW_HWNDNEXT);
+        while w != 0 && w != host {
+            if !ours(w) && is_app_window(w) {
+                return true;
+            }
+            w = GetWindow(w, GW_HWNDNEXT);
+        }
+        false
+    }
 }
 
 /// Places `hwnd` directly above the desktop host, skipping our own windows.

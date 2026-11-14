@@ -492,6 +492,7 @@ extern "system" {
     pub fn GetCaretBlinkTime() -> u32;
     pub fn GetFocus() -> HWND;
     pub fn IsWindowVisible(h: HWND) -> BOOL;
+    pub fn IsIconic(h: HWND) -> BOOL;
     pub fn SetFocus(h: HWND) -> HWND;
     pub fn GetWindowTextW(h: HWND, b: PWSTR, n: i32) -> i32;
     pub fn SetWindowTextW(h: HWND, s: PCWSTR) -> BOOL;
@@ -558,6 +559,7 @@ extern "system" {
     pub fn DwmEnableBlurBehindWindow(h: HWND, b: *const DWM_BLURBEHIND) -> HRESULT;
     pub fn DwmExtendFrameIntoClientArea(h: HWND, m: *const MARGINS) -> HRESULT;
     pub fn DwmSetWindowAttribute(h: HWND, a: u32, v: *const c_void, n: u32) -> HRESULT;
+    pub fn DwmGetWindowAttribute(h: HWND, a: u32, v: *mut c_void, n: u32) -> HRESULT;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]

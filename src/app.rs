@@ -300,11 +300,12 @@ impl App {
             f.sc = GetDpiForWindow(f.hwnd).max(96) as f32 / 96.0;
             f.place(&self.g);
             f.render(&self.g, &mut self.fonts);
-            ShowWindow(f.hwnd, SW_SHOWNOACTIVATE);
             RegisterDragDrop(f.hwnd, crate::drop::target_ptr());
             let h = f.hwnd;
             self.wins.push(f);
+            // sink before showing, or it flashes over open apps
             self.sink(h);
+            SetWindowPos(h, 0, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
         let k = self.wins.len() - 1;
         self.update_blur(k);
@@ -346,7 +347,8 @@ impl App {
         if self.is_ours(h) || self.g.on_top {
             return;
         }
-        let d = desk::is_desktop(h);
+        // At sign-in the desktop can have focus with apps on top of it. Only Win+D counts.
+        let d = desk::is_desktop(h) && desk::covers_apps(h, &|x| self.is_ours(x));
         if d == self.topmost {
             return;
         }
