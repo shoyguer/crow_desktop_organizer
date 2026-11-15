@@ -5,20 +5,17 @@
 use crate::util::*;
 use alloc::vec::Vec;
 
-/// The crow's head (the same one Crow Music Player wears its headphones on)
-/// behind a folder, on an amber tile in the same color as the default
-/// folders. Only three shapes, so it still reads at 16 px.
+/// A crow on an amber tile, in the same color as the default folders.
 const LOGO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-<defs><linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFCF5C"/><stop offset="1" stop-color="#EE9A2E"/></linearGradient>
-<linearGradient id="f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFF3DE"/></linearGradient></defs>
+<defs><linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFCF5C"/><stop offset="1" stop-color="#EE9A2E"/></linearGradient></defs>
 <rect x="16" y="16" width="224" height="224" rx="54" fill="url(#t)"/>
-<g transform="translate(-112 -6) scale(1.45)"><g transform="translate(-10 2)">
-<path fill="#17181C" d="M114 104 C116 78 134 58 158 57 C173 56 185 63 192 72 L234 92 C220 99 206 104 192 106 L180 148 L112 148 Z"/>
+<g transform="translate(-10 2)">
+<path fill="#17181C" d="M114 104 C116 78 134 58 158 57 C173 56 185 63 192 72 L234 92 C220 99 206 104 192 106 C197 128 190 153 170 170 C154 184 132 191 110 191 L58 214 L70 196 L46 197 C66 182 82 167 92 150 C100 136 107 120 114 104 Z"/>
+<path fill="#2C2E36" d="M122 112 C137 116 150 130 151 148 C152 165 139 178 115 185 L80 194 C95 177 105 161 110 144 C113 131 116 120 122 112 Z"/>
 <path fill="#2C2E36" d="M192 72 L234 92 C224 92 206 89 192 86 Z"/>
-<circle cx="166" cy="76" r="6.5" fill="#FFCF5C"/>
-</g></g>
-<path fill="url(#f)" d="M30 150 Q30 140 40 140 L88 140 L102 154 L216 154 Q226 154 226 164 L226 210 Q226 220 216 220 L40 220 Q30 220 30 210 Z"/>
-</svg>"##;
+<circle cx="166" cy="76" r="6.5" fill="#F5B841"/>
+<path d="M136 189 L132 210 M154 184 L152 210" stroke="#17181C" stroke-width="7" stroke-linecap="round"/>
+</g></svg>"##;
 
 /// Icons for the desktop right-click menu, drawn on a 16 unit grid so they stay
 /// sharp at 16 px. Amber with dark details, readable on light and dark menus.
