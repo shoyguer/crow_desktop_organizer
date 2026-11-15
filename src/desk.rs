@@ -97,23 +97,26 @@ pub fn covers_apps(h: HWND, ours: &dyn Fn(HWND) -> bool) -> bool {
     }
 }
 
-/// Places `hwnd` directly above the desktop host, skipping our own windows.
-pub fn sink(hwnd: HWND, ours: &dyn Fn(HWND) -> bool) {
+/// The window `hwnd` goes after to sit directly above the desktop host, skipping our own windows.
+pub fn layer_slot(hwnd: HWND, ours: &dyn Fn(HWND) -> bool) -> HWND {
     unsafe {
         let h = host();
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         if h == 0 {
-            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
-            return;
+            return HWND_BOTTOM;
         }
         let mut above = GetWindow(h, GW_HWNDPREV);
         while above != 0 && (above == hwnd || ours(above)) {
             above = GetWindow(above, GW_HWNDPREV);
         }
         let topmost = above != 0 && (GetWindowLongPtrW(above, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
-        let after = if above == 0 || topmost { HWND_TOP } else { above };
-        SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
+        if above == 0 || topmost { HWND_TOP } else { above }
     }
+}
+
+/// Places `hwnd` directly above the desktop host.
+pub fn sink(hwnd: HWND, ours: &dyn Fn(HWND) -> bool) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe { SetWindowPos(hwnd, layer_slot(hwnd, ours), 0, 0, 0, 0, flags) };
 }
 
 pub fn set_topmost(hwnd: HWND, on: bool) {
