@@ -368,6 +368,7 @@ extern "system" {
     pub fn FindFirstChangeNotificationW(p: PCWSTR, sub: BOOL, filter: u32) -> HANDLE;
     pub fn FindNextChangeNotification(h: HANDLE) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
+    pub fn SetPriorityClass(p: HANDLE, class: u32) -> BOOL;
     pub fn K32EmptyWorkingSet(p: HANDLE) -> BOOL;
     pub fn K32GetProcessMemoryInfo(p: HANDLE, c: *mut PROCESS_MEMORY_COUNTERS, cb: u32) -> BOOL;
     pub fn CreateFileMappingW(h: HANDLE, sa: *const c_void, prot: u32, hi: u32, lo: u32, n: PCWSTR) -> HANDLE;

@@ -79,7 +79,10 @@ pub extern "system" fn entry() -> ! {
         }
         OleInitialize(core::ptr::null_mut());
 
+        // high priority while loading, sign-in keeps the PC busy
+        SetPriorityClass(GetCurrentProcess(), 0x80 /*HIGH_PRIORITY_CLASS*/);
         let a = app::App::init();
+        SetPriorityClass(GetCurrentProcess(), 0x20 /*NORMAL_PRIORITY_CLASS*/);
         update::on_start();
         if new_req != 0 {
             a.new_folder_at_cursor(new_req == 2);

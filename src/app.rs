@@ -192,7 +192,14 @@ impl App {
     pub fn init() -> &'static mut App {
         let pc = store::computer_name();
         let ini = store::ini_path();
-        let data = read_file_max(&ini, 2 << 20);
+        let mut data = read_file_max(&ini, 2 << 20);
+        // the file may not be readable yet at sign-in. Wait, or we'd save defaults over it.
+        let mut tries = 0;
+        while data.is_none() && file_size(&ini).is_some_and(|n| n <= 2 << 20) && tries < 240 {
+            unsafe { Sleep(500) };
+            data = read_file_max(&ini, 2 << 20);
+            tries += 1;
+        }
         let mut cfg = match &data {
             Some(d) => Config::parse(core::str::from_utf8(d).unwrap_or("")),
             None => default_config(),
