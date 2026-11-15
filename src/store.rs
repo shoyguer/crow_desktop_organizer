@@ -380,13 +380,18 @@ pub fn set_autostart(on: bool) {
 
 /// Same, for a given CrowDO.exe (used by the installer). The app starts with
 /// --background so it doesn't open its settings window at every sign-in.
+/// Uses a logon task, or the Run key if that fails.
 pub fn set_autostart_for(exe: &[u16], on: bool) {
+    let task = on && crate::task::register(exe);
+    if !on {
+        crate::task::remove();
+    }
     unsafe {
         let mut k: HKEY = 0;
         if RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY.as_ptr(), 0, core::ptr::null(), 0, KEY_WRITE | KEY_READ, core::ptr::null(), &mut k, null_mut()) != 0 {
             return;
         }
-        if on {
+        if on && !task {
             let v = wz(&wcat(&[w!("\""), exe, w!("\" --background")]));
             let mut cur = [0u16; 600];
             let mut len = (cur.len() * 2) as u32;

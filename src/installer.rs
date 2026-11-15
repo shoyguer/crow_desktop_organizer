@@ -736,7 +736,7 @@ pub fn setup(payload: &'static [u8]) {
     let silent = cl.split_whitespace().skip(1).any(|a| a.eq_ignore_ascii_case("/S") || a.eq_ignore_ascii_case("--silent"));
     if silent {
         let fresh = installed_version().is_none() && !old_name::installed();
-        let startup = fresh || reg_has(store::RUN_KEY, Some(w!("Crow DO"))) || reg_has(store::RUN_KEY, Some(old_name::RUN_VALUE));
+        let startup = fresh || crate::task::exists() || reg_has(store::RUN_KEY, Some(w!("Crow DO"))) || reg_has(store::RUN_KEY, Some(old_name::RUN_VALUE));
         let menu = fresh || reg_has(store::DESK_KEY, None) || reg_has(old_name::DESK_KEY, None);
         let updates = if fresh { Some(true) } else { crate::update::choice().or_else(old_name::check_updates) };
         let ok = install(payload, startup, menu, updates);

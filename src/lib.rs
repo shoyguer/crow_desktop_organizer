@@ -33,6 +33,7 @@ pub mod settings;
 pub mod snapshot;
 pub mod store;
 pub mod svg;
+pub mod task;
 pub mod text;
 pub mod ui;
 pub mod uikit;
