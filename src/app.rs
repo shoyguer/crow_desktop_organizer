@@ -132,6 +132,10 @@ unsafe extern "system" fn folder_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             return DefWindowProcW(h, m, w, l);
         }
         WM_DPICHANGED => a.on_dpi(i, (w & 0xFFFF) as u32),
+        WM_WINDOWPOSCHANGING => {
+            a.keep_down(i, &mut *(l as *mut WINDOWPOS));
+            return DefWindowProcW(h, m, w, l);
+        }
         _ => return DefWindowProcW(h, m, w, l),
     }
     0
@@ -332,7 +336,7 @@ impl App {
     }
 
     pub fn sink(&self, h: HWND) {
-        if self.topmost || self.g.on_top {
+        if self.topmost {
             desk::set_topmost(h, true);
         } else {
             if unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0 {
@@ -341,6 +345,17 @@ impl App {
             desk::sink(h, &|x| self.is_ours(x));
         }
         self.follow(h);
+    }
+
+    /// Whatever tries to move a folder up the z-order (Windows itself included)
+    /// gets it put back right above the desktop. Only Win+D, "always above" and
+    /// a folder open under the pointer may rise above other windows.
+    pub fn keep_down(&self, i: usize, wp: &mut WINDOWPOS) {
+        let f = &self.wins[i];
+        if wp.flags & SWP_NOZORDER != 0 || self.topmost || (f.cfg.mode == Mode::Hover && f.target > 0.0) {
+            return;
+        }
+        wp.hwndInsertAfter = desk::layer_slot(wp.hwnd, &|x| self.is_ours(x));
     }
 
     /// Re-stacks a folder's blur backdrop right below it after z-order changes.
@@ -356,6 +371,11 @@ impl App {
         }
         // At sign-in the desktop can have focus with apps on top of it. Only Win+D counts.
         let d = desk::is_desktop(h) && desk::covers_apps(h, &|x| self.is_ours(x));
+        self.set_topmost(d);
+    }
+
+    /// Lifts every folder above all windows (Win+D) or sends them back down.
+    pub fn set_topmost(&mut self, d: bool) {
         if d == self.topmost {
             return;
         }
@@ -448,7 +468,7 @@ impl App {
         unsafe { KillTimer(f.hwnd, T_HOVER) };
         f.target = 1.0;
         f.place(&self.g);
-        if !self.topmost && !self.g.on_top {
+        if !self.topmost {
             desk::raise(f.hwnd);
         }
         self.render(i);
@@ -511,7 +531,7 @@ impl App {
             self.on_idle();
         }
         // just in case, push back any folder that ended up over an app
-        if !self.topmost && !self.g.on_top && self.drag_src.is_none() && !self.is_ours(unsafe { GetForegroundWindow() }) {
+        if !self.topmost && self.drag_src.is_none() && !self.is_ours(unsafe { GetForegroundWindow() }) {
             for w in &self.wins {
                 let resting = !w.animating() && !(w.cfg.mode == Mode::Hover && w.target != 0.0);
                 if resting && desk::covers_apps(w.hwnd, &|x| self.is_ours(x)) {
