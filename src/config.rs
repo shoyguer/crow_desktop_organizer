@@ -14,8 +14,15 @@ pub enum Mode {
 /// How the panel header is set apart from the content.
 pub const HEADER_NAMES: [&str; 4] = ["tint", "band", "line", "none"];
 pub fn header_parse(v: &str) -> Option<u8> {
+    // the app calls tint "Gradient", so that name works too
+    if v.eq_ignore_ascii_case("gradient") {
+        return Some(0);
+    }
     HEADER_NAMES.iter().position(|n| v.eq_ignore_ascii_case(n)).map(|i| i as u8)
 }
+
+/// Keys that open the search over every folder.
+pub const HOTKEY_NAMES: [&str; 3] = ["off", "ctrl+alt+space", "ctrl+shift+space"];
 
 #[derive(Clone)]
 pub struct Global {
@@ -38,7 +45,6 @@ pub struct Global {
     pub shadow: bool,
     pub label_shadow: bool,
     pub snap: i32,
-    pub on_top: bool,
     pub blur_kind: i32,
     pub header: u8,
     pub header_strength: i32,
@@ -50,6 +56,13 @@ pub struct Global {
     pub def_color: u32,
     pub def_size: i32,
     pub def_columns: i32,
+    pub def_rows: i32,
+    pub def_panel_rows: i32,
+    pub def_autofit: bool,
+    pub def_label: bool,
+    pub def_locked: bool,
+    /// Search over every folder: an index into HOTKEY_NAMES.
+    pub hotkey: u8,
 }
 
 impl Default for Global {
@@ -74,9 +87,8 @@ impl Default for Global {
             shadow: true,
             label_shadow: true,
             snap: 8,
-            on_top: false,
             blur_kind: 0,
-            header: 0,
+            header: 1,
             header_strength: 24,
             show_count: false,
             desktop_menu: true,
@@ -84,6 +96,12 @@ impl Default for Global {
             def_color: 0,
             def_size: 64,
             def_columns: 5,
+            def_rows: 4,
+            def_panel_rows: 2,
+            def_autofit: true,
+            def_label: true,
+            def_locked: false,
+            hotkey: 1,
         }
     }
 }
@@ -112,6 +130,10 @@ pub struct Folder {
     pub pos: Vec<(String, i32, i32)>,
     pub order: Vec<String>,
     pub item_icons: Vec<(String, String)>,
+    /// Name patterns, separated by commas. New desktop items that match move in.
+    pub rules: String,
+    /// Folders only: shrink to fit the shortcuts, up to columns by rows. Off keeps the full size.
+    pub autofit: bool,
 }
 
 impl Folder {
@@ -137,6 +159,8 @@ impl Folder {
             pos: Vec::new(),
             order: Vec::new(),
             item_icons: Vec::new(),
+            rules: String::new(),
+            autofit: true,
         }
     }
     pub fn item_icon(&self, file: &str) -> Option<&str> {
@@ -222,6 +246,8 @@ impl Config {
                             }
                         }
                     }
+                    "auto_add" => f.rules = v.into(),
+                    "autofit" => f.autofit = b(v),
                     "items" => f.order = v.split('|').map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from).collect(),
                     "item_icon" => {
                         if let Some((a, p)) = v.split_once('|') {
@@ -252,7 +278,6 @@ impl Config {
                     "shadow" => g.shadow = b(v),
                     "label_shadow" => g.label_shadow = b(v),
                     "snap" => g.snap = int(g.snap).clamp(0, 128),
-                    "always_on_top" => g.on_top = b(v),
                     "blur_kind" => g.blur_kind = int(0).clamp(0, 1),
                     "header" => g.header = header_parse(v).unwrap_or(g.header),
                     "header_strength" => g.header_strength = int(g.header_strength).clamp(0, 100),
@@ -262,6 +287,12 @@ impl Config {
                     "default_color" => g.def_color = if v.eq_ignore_ascii_case("auto") { 0 } else { col(0) },
                     "default_folder_size" => g.def_size = int(g.def_size).clamp(24, 256),
                     "default_columns" => g.def_columns = int(g.def_columns).clamp(1, 16),
+                    "default_rows" => g.def_rows = int(g.def_rows).clamp(1, 12),
+                    "default_panel_rows" => g.def_panel_rows = int(g.def_panel_rows).clamp(1, 12),
+                    "default_autofit" => g.def_autofit = b(v),
+                    "default_label" => g.def_label = b(v),
+                    "default_locked" => g.def_locked = b(v),
+                    "search_hotkey" => g.hotkey = HOTKEY_NAMES.iter().position(|n| v.eq_ignore_ascii_case(n)).unwrap_or(g.hotkey as usize) as u8,
                     _ => {}
                 }
             }
@@ -291,7 +322,7 @@ impl Config {
         let mut s = String::with_capacity(2048);
         s.push_str("; Crow DO settings. Edit and save, changes show up right away.\n");
         s.push_str("; Colors are #RRGGBB or #RRGGBBAA, where AA is the opacity.\n; mode is hover (opens when you point at it) or panel (always open).\n");
-        s.push_str("; header is tint, band, line or none, here or per folder.\n; The pos lines remember where each folder sits on each computer.\n\n[global]\n");
+        s.push_str("; header is tint (the gradient), band, line or none, here or per folder.\n; The pos lines remember where each folder sits on each computer.\n\n[global]\n");
         let kv = |s: &mut String, k: &str, v: &str| {
             s.push_str(k);
             s.push_str(" = ");
@@ -331,7 +362,6 @@ impl Config {
         ki(&mut s, "shadow", g.shadow as i64);
         ki(&mut s, "label_shadow", g.label_shadow as i64);
         ki(&mut s, "snap", g.snap as i64);
-        ki(&mut s, "always_on_top", g.on_top as i64);
         kv(&mut s, "header", HEADER_NAMES[g.header as usize & 3]);
         ki(&mut s, "header_strength", g.header_strength as i64);
         ki(&mut s, "show_count", g.show_count as i64);
@@ -343,6 +373,12 @@ impl Config {
         }
         ki(&mut s, "default_folder_size", g.def_size as i64);
         ki(&mut s, "default_columns", g.def_columns as i64);
+        ki(&mut s, "default_rows", g.def_rows as i64);
+        ki(&mut s, "default_panel_rows", g.def_panel_rows as i64);
+        ki(&mut s, "default_autofit", g.def_autofit as i64);
+        ki(&mut s, "default_label", g.def_label as i64);
+        ki(&mut s, "default_locked", g.def_locked as i64);
+        kv(&mut s, "search_hotkey", HOTKEY_NAMES[(g.hotkey as usize).min(2)]);
         for f in &self.folders {
             s.push_str("\n[folder]\n");
             ki(&mut s, "id", f.id as i64);
@@ -367,6 +403,12 @@ impl Config {
             }
             if let Some(h) = f.header {
                 kv(&mut s, "header", HEADER_NAMES[h as usize & 3]);
+            }
+            if !f.rules.is_empty() {
+                kv(&mut s, "auto_add", &f.rules);
+            }
+            if f.mode == Mode::Hover {
+                ki(&mut s, "autofit", f.autofit as i64);
             }
             for (n, x, y) in &f.pos {
                 s.push_str("pos = ");
