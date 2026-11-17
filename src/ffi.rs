@@ -224,6 +224,7 @@ pub const IDC_ARROW: usize = 32512;
 pub const IDC_HAND: usize = 32649;
 pub const IDC_SIZEALL: usize = 32646;
 pub const IDC_SIZENWSE: usize = 32642;
+pub const IDC_SIZENESW: usize = 32643;
 
 pub const WM_CREATE: u32 = 0x01;
 pub const WM_DESTROY: u32 = 0x02;
@@ -250,6 +251,10 @@ pub const WM_RBUTTONUP: u32 = 0x205;
 pub const WM_MBUTTONUP: u32 = 0x208;
 pub const WM_MOUSEWHEEL: u32 = 0x20A;
 pub const WM_CAPTURECHANGED: u32 = 0x215;
+pub const WM_POINTERUPDATE: u32 = 0x245;
+pub const WM_POINTERDOWN: u32 = 0x246;
+pub const WM_POINTERUP: u32 = 0x247;
+pub const PT_TOUCH: u32 = 2;
 pub const WM_MOUSELEAVE: u32 = 0x2A3;
 pub const WM_DPICHANGED: u32 = 0x2E0;
 pub const WM_DISPLAYCHANGE: u32 = 0x7E;
@@ -324,6 +329,16 @@ pub const OFN_FILEMUSTEXIST: u32 = 0x1000;
 pub const OFN_PATHMUSTEXIST: u32 = 0x800;
 pub const OFN_NOCHANGEDIR: u32 = 8;
 pub const OFN_EXPLORER: u32 = 0x80000;
+pub const OFN_OVERWRITEPROMPT: u32 = 2;
+pub const WM_HOTKEY: u32 = 0x312;
+pub const MOD_ALT: u32 = 1;
+pub const MOD_CONTROL: u32 = 2;
+pub const MOD_SHIFT: u32 = 4;
+pub const MOD_NOREPEAT: u32 = 0x4000;
+pub const VK_SPACE: usize = 0x20;
+pub const VK_PRIOR: usize = 0x21;
+pub const VK_NEXT: usize = 0x22;
+pub const VK_F2: usize = 0x71;
 pub const EM_SETSEL: u32 = 0xB1;
 pub const EM_LIMITTEXT: u32 = 0xC5;
 pub const MB_OK: u32 = 0;
@@ -566,6 +581,15 @@ extern "system" {
 #[link(name = "user32", kind = "raw-dylib")]
 extern "system" {
     pub fn SetWindowCompositionAttribute(h: HWND, d: *mut WINCOMPATTRDATA) -> BOOL;
+    pub fn GetPointerType(id: u32, t: *mut u32) -> BOOL;
+    pub fn RegisterHotKey(h: HWND, id: i32, mods: u32, vk: u32) -> BOOL;
+    pub fn UnregisterHotKey(h: HWND, id: i32) -> BOOL;
+}
+
+/// True when a WM_POINTER message comes from a finger on a touch screen.
+pub fn is_touch(w: WPARAM) -> bool {
+    let mut t = 0u32;
+    unsafe { GetPointerType((w & 0xFFFF) as u32, &mut t) != 0 && t == PT_TOUCH }
 }
 
 #[link(name = "shell32", kind = "raw-dylib")]
@@ -580,6 +604,7 @@ extern "system" {
 #[link(name = "comdlg32", kind = "raw-dylib")]
 extern "system" {
     pub fn GetOpenFileNameW(o: *mut OPENFILENAMEW) -> BOOL;
+    pub fn GetSaveFileNameW(o: *mut OPENFILENAMEW) -> BOOL;
 }
 
 // ------------------------------------------------------------- COM helpers
