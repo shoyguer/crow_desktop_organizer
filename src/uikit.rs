@@ -11,6 +11,9 @@ use crate::text::{self, Mask};
 use crate::util::*;
 use alloc::vec::Vec;
 
+/// Crow's own yellow, the accent of every settings screen whatever the folder colors are.
+pub const ACCENT: u32 = 0xFFF5B841;
+
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub bg: u32,
@@ -138,6 +141,7 @@ pub enum Ic {
     Info,
     GitHub,
     Refresh,
+    Search,
 }
 
 /// Icon coverage masks, drawn from small vector paths on a 24 unit grid.
@@ -325,6 +329,11 @@ fn icon_mask(ic: Ic, s: i32) -> Vec<u8> {
             ph.line_to(p(15.5, 14.0));
         }
         Ic::GitHub => {}
+        Ic::Search => {
+            ph.ellipse(10.5, 10.5, 6.0, 6.0);
+            ph.move_to(p(15.0, 15.0));
+            ph.line_to(p(20.0, 20.0));
+        }
         Ic::Info => {
             ph.ellipse(12.0, 12.0, 8.5, 8.5);
             ph.move_to(p(12.0, 11.0));
@@ -407,12 +416,12 @@ impl<'a> Ui<'a> {
         (hot, clicked)
     }
 
-    fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32, alpha: f32) {
+    pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32, alpha: f32) {
         if let Some(cv) = self.cv.as_deref_mut() {
             cv.rrect(x, y, w, h, r, c, c, (clamp(alpha, 0.0, 1.0) * 255.0) as u32, 1.0);
         }
     }
-    fn ring(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32, c: u32) {
+    pub fn ring(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32, c: u32) {
         if let Some(cv) = self.cv.as_deref_mut() {
             cv.rrect_stroke(x, y, w, h, r, t, c, c, 255);
         }
@@ -851,8 +860,6 @@ impl<'a> Ui<'a> {
         let ha = self.anim.get(id, if hot && !selected { 1.0 } else { 0.0 });
         if selected {
             self.fill(x, y, w, h, self.s(8.0), self.th.surface_hot, 1.0);
-            let a = self.th.accent;
-            self.fill(x, y + self.s(9.0), self.s(3.0), h - self.s(18.0), self.s(1.5), a, 1.0);
         } else if ha > 0.0 {
             self.fill(x, y, w, h, self.s(8.0), self.th.surface, ha);
         }
