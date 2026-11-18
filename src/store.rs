@@ -156,7 +156,7 @@ pub enum Import {
 }
 
 /// The desktop shared by all users (C:\Users\Public\Desktop).
-fn public_desktop() -> WString {
+pub fn public_desktop() -> WString {
     let p = env(w!("PUBLIC"));
     if p.is_empty() {
         return Vec::new();
@@ -296,14 +296,9 @@ pub unsafe fn create_link(lnk: &[u16], target: &[u16]) -> bool {
     ok
 }
 
-/// Moves a shortcut out of the organizer back to the desktop.
-pub fn export_to_desktop(path: &[u16]) -> bool {
-    let dst = wz(&unique_path(&desktop_dir(), file_name(path)));
-    let ok = unsafe { MoveFileExW(wz(path).as_ptr(), dst.as_ptr(), MOVEFILE_COPY_ALLOWED) != 0 };
-    if ok {
-        tell_shell(if is_dir(&dst) { SHCNE_MKDIR } else { SHCNE_CREATE }, &dst);
-    }
-    ok
+/// Moves a shortcut out of the organizer back to the desktop and returns where it went.
+pub fn export_to_desktop(path: &[u16]) -> Option<WString> {
+    move_to(path, &desktop_dir(), file_name(path))
 }
 
 const SHCNE_CREATE: i32 = 0x2;
@@ -318,6 +313,27 @@ fn tell_shell(event: i32, path_z: &[u16]) {
     const SHCNF_PATHW: u32 = 0x5;
     const SHCNF_FLUSHNOWAIT: u32 = 0x3000;
     unsafe { SHChangeNotify(event, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path_z.as_ptr() as _, null_mut()) };
+}
+
+/// Moves `src` into `dir` as `name` (or a free variant of it) and returns the new path.
+/// Explorer hears about it when a desktop is on either side.
+pub fn move_to(src: &[u16], dir: &[u16], name: &[u16]) -> Option<WString> {
+    let dst = unique_path(dir, name);
+    let (s, d) = (wz(src), wz(&dst));
+    if unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), MOVEFILE_COPY_ALLOWED) } == 0 {
+        return None;
+    }
+    let desk = |p: &[u16]| {
+        let pd = public_desktop();
+        weq_ic(parent_dir(p), &desktop_dir()) || (!pd.is_empty() && weq_ic(parent_dir(p), &pd))
+    };
+    if desk(src) {
+        tell_shell(SHCNE_DELETE, &s);
+    }
+    if desk(&dst) {
+        tell_shell(if is_dir(&dst) { SHCNE_MKDIR } else { SHCNE_CREATE }, &d);
+    }
+    Some(dst)
 }
 
 pub fn move_between(src: &[u16], dir: &[u16]) -> Option<WString> {
