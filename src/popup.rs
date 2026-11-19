@@ -303,20 +303,24 @@ impl App {
 
     /// Opens the Crow settings window, or brings it to the front.
     pub fn open_prefs(&mut self) {
+        // The window comes up first, while Crow still has the focus to give it,
+        // and then the menu or popover fades away.
         if let Some(p) = self.prefs.as_ref() {
             unsafe {
                 ShowWindow(p.hwnd, SW_SHOW);
                 SetForegroundWindow(p.hwnd);
             }
-            return;
+        } else {
+            // a fresh window doesn't repeat the result of an earlier update check
+            if self.update_state != crate::update::CHECKING {
+                self.update_state = 0;
+            }
+            let p = self.make_prefs();
+            self.show(Slot::Prefs, p);
         }
-        self.close_popup(false);
-        // a fresh window doesn't repeat the result of an earlier update check
-        if self.update_state != crate::update::CHECKING {
-            self.update_state = 0;
+        if self.popup.as_ref().is_some_and(|p| !p.closing) {
+            self.close_popup(true);
         }
-        let p = self.make_prefs();
-        self.show(Slot::Prefs, p);
     }
 
     pub fn make_prefs(&mut self) -> Box<Popup> {
@@ -471,11 +475,7 @@ impl App {
         if draw && !matches!(&p.cv, Some(c) if c.w == cw && c.h == ch) {
             p.cv = Canvas::dib(cw, ch);
         }
-        let accent = match &p.kind {
-            Kind::Prefs(_) => self.wins.first().map_or(0xFFF5B841, |w| w.cfg.color),
-            _ => self.by_id(p.folder()).map_or(0xFF5B8CFF, |i| self.wins[i].cfg.color),
-        };
-        let th = Theme::dark(accent);
+        let th = Theme::dark(ACCENT);
         let radius = if s == Slot::Prefs { 14.0 } else { 12.0 };
         let mut cvo = if draw { p.cv.take() } else { None };
         if let Some(cv) = cvo.as_mut() {
@@ -661,8 +661,12 @@ impl App {
                 return Some(1);
             }
             WM_ACTIVATE => {
-                if s == Slot::Pop && (w & 0xFFFF) == WA_INACTIVE && !p.modal {
+                let active = (w & 0xFFFF) != WA_INACTIVE;
+                if s == Slot::Pop && !active && !p.modal {
                     self.close(s, true);
+                }
+                if s == Slot::Prefs {
+                    self.prefs_activated(active);
                 }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => self.popup_key(s, w),
@@ -688,6 +692,14 @@ impl App {
             _ => return None,
         }
         Some(0)
+    }
+
+    /// Folders lifted by Win+D go back down when the settings window is used,
+    /// like they do for any app.
+    fn prefs_activated(&mut self, active: bool) {
+        if active {
+            self.set_topmost(false);
+        }
     }
 
     fn popup_key(&mut self, s: Slot, vk: usize) {
