@@ -387,6 +387,26 @@ pub struct Ui<'a> {
     pub view: (f32, f32),
     /// Id whose press just ended this event (sliders commit on release).
     pub released_id: u32,
+    /// Area covered by an open dropdown (x0, y0, x1, y1). Widgets under it ignore the mouse.
+    pub block: [f32; 4],
+    /// Tooltip of the option under the pointer: its text, the option's area
+    /// (x0, y0, x1, y1), which picture goes with it (0 for none) and a value
+    /// the picture shows instead of the current one (see preview.rs).
+    pub tip: Option<(&'static str, [f32; 4], u8, (u8, i64))>,
+    /// Tooltip that stays while the mouse button is held (a slider being dragged).
+    pub tip_keep: usize,
+    /// Which swatch or segment is under the pointer, after drawing them, or -1.
+    pub hot_item: i32,
+    /// Set before a toggle or slider whose value isn't the default, so it shows a reset button.
+    pub reset_on: bool,
+    /// That reset button was clicked.
+    pub reset_hit: bool,
+    /// The pointer is on a reset button, so its own tooltip wins.
+    pub tip_fixed: bool,
+    /// A slider or color picker is being dragged, so its tooltip shows right away.
+    pub dragging: bool,
+    /// Extra width on both sides that still counts as being on the option.
+    pub tip_slack: f32,
 }
 
 pub fn fmt_num(v: i32, unit: &str) -> alloc::string::String {
@@ -405,7 +425,9 @@ impl<'a> Ui<'a> {
     pub fn interact(&mut self, id: u32, x: f32, y: f32, w: f32, h: f32) -> (bool, bool) {
         let i = self.inp;
         let visible = i.my >= self.view.0 && i.my < self.view.1;
-        let hot = i.inside && visible && i.mx >= x && i.mx < x + w && i.my >= y && i.my < y + h;
+        let b = self.block;
+        let covered = i.mx >= b[0] && i.mx < b[2] && i.my >= b[1] && i.my < b[3];
+        let hot = i.inside && visible && !covered && i.mx >= x && i.mx < x + w && i.my >= y && i.my < y + h;
         if hot && i.pressed {
             *self.active = id;
         }
@@ -896,6 +918,324 @@ impl<'a> Ui<'a> {
         let (x, w) = (self.x + self.s(8.0), self.w - self.s(16.0));
         self.fill(x, y, w, self.s(1.0), 0.0, self.th.border, 1.0);
         self.y += self.s(10.0);
+    }
+}
+
+/// A finger dragging content up or down on a touch screen.
+#[derive(Clone, Copy)]
+pub struct Pan {
+    x0: i32,
+    y0: i32,
+    /// Scroll position when the finger went down.
+    pub s0: f32,
+    /// Moving up or down, so it scrolls.
+    pub on: bool,
+    /// Moved sideways first, so it's left to the normal mouse handling.
+    pub off: bool,
+    last: (i32, f64),
+    /// Finger speed in px per ms, for the fling at the end.
+    pub vel: f32,
+    /// What the pan scrolls, picked by the caller.
+    pub tag: u8,
+}
+
+impl Pan {
+    pub fn new(x: i32, y: i32, s0: f32, tag: u8) -> Pan {
+        Pan { x0: x, y0: y, s0, on: false, off: false, last: (y, now_ms()), vel: 0.0, tag }
+    }
+    /// Takes the next finger position. Once it scrolls, returns how far it moved down in px.
+    pub fn update(&mut self, x: i32, y: i32, slop: i32) -> Option<f32> {
+        if self.off {
+            return None;
+        }
+        let (dx, dy) = (x - self.x0, y - self.y0);
+        if !self.on {
+            if dy.abs() > slop && dy.abs() >= dx.abs() {
+                self.on = true;
+            } else {
+                self.off = dx.abs() > slop;
+                return None;
+            }
+        }
+        let now = now_ms();
+        let dt = (now - self.last.1).max(1.0) as f32;
+        self.vel = self.vel * 0.5 + (y - self.last.0) as f32 / dt * 0.5;
+        self.last = (y, now);
+        Some(dy as f32)
+    }
+    /// Still too short to tell a scroll from a tap or a drag.
+    pub fn pending(&self) -> bool {
+        !self.on && !self.off
+    }
+}
+
+/// A dropdown list with a search box, for long lists like the languages.
+pub struct Dropdown {
+    pub open: bool,
+    pub search: Edit,
+    /// Where the list should scroll to, in px. The drawn list eases toward it.
+    pub scroll: f32,
+    pub max_scroll: f32,
+    /// Row highlighted with the arrow keys, among the matches.
+    pub key: usize,
+    /// Enter was pressed in the search box.
+    pub enter: bool,
+    /// Items that match the search, from the last pass.
+    pub hits: Vec<usize>,
+    /// The closed box and the open list from the last pass, as (x0, y0, x1, y1).
+    pub trig: [f32; 4],
+    pub panel: [f32; 4],
+    grab: f32,
+}
+
+const ROW: f32 = 32.0;
+
+impl Dropdown {
+    pub fn new() -> Dropdown {
+        Dropdown {
+            open: false,
+            search: Edit::new(&[], 40, false),
+            scroll: 0.0,
+            max_scroll: 0.0,
+            key: usize::MAX,
+            enter: false,
+            hits: Vec::new(),
+            trig: [0.0; 4],
+            panel: [0.0; 4],
+            grab: 0.0,
+        }
+    }
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+        self.search = Edit::new(&[], 40, false);
+        self.key = usize::MAX;
+        self.enter = false;
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let p = self.panel;
+        self.open && x >= p[0] && x < p[2] && y >= p[1] && y < p[3]
+    }
+    pub fn on_trigger(&self, x: f32, y: f32) -> bool {
+        let p = self.trig;
+        x >= p[0] && x < p[2] && y >= p[1] && y < p[3]
+    }
+    pub fn scroll_by(&mut self, d: f32) {
+        self.scroll = clamp(self.scroll + d, 0.0, self.max_scroll);
+    }
+    /// Moves the highlight through the matches.
+    pub fn step(&mut self, dir: i32) {
+        let n = self.hits.len();
+        if n == 0 {
+            return;
+        }
+        self.key = if self.key >= n {
+            if dir > 0 { 0 } else { n - 1 }
+        } else {
+            (self.key as i32 + dir).clamp(0, n as i32 - 1) as usize
+        };
+    }
+    /// The search text changed, so start again from the first match.
+    pub fn searched(&mut self) {
+        self.key = if self.search.text.is_empty() { usize::MAX } else { 0 };
+        self.scroll = 0.0;
+    }
+}
+
+/// Lowercase for search, for the alphabets the app's languages use (Latin with
+/// accents and Cyrillic). Much smaller than the full Unicode tables.
+pub fn fold(c: char) -> char {
+    let u = c as u32;
+    let l = match u {
+        0x41..=0x5A | 0xC0..=0xD6 | 0xD8..=0xDE => u + 32,
+        0x100..=0x137 | 0x14A..=0x177 if u % 2 == 0 && u != 0x130 => u + 1,
+        0x139..=0x148 | 0x179..=0x17E if u % 2 == 1 => u + 1,
+        0x178 => 0xFF,
+        0x410..=0x42F => u + 32,
+        0x400..=0x40F => u + 80,
+        _ => u,
+    };
+    char::from_u32(l).unwrap_or(c)
+}
+
+/// Case-insensitive search of `query` inside `text`.
+pub fn matches(text: &str, query: &str) -> bool {
+    let low = |s: &str| s.chars().map(fold).collect::<alloc::string::String>();
+    query.is_empty() || low(text).contains(low(query).as_str())
+}
+
+fn fade(c: u32, a: f32) -> u32 {
+    (c & 0x00FF_FFFF) | ((((c >> 24) as f32) * clamp(a, 0.0, 1.0)) as u32) << 24
+}
+
+impl<'a> Ui<'a> {
+    /// The closed dropdown, showing the current choice. Returns true when clicked.
+    pub fn select_box(&mut self, id: u32, label: &str, dd: &mut Dropdown) -> bool {
+        let h = self.s(34.0);
+        let (x, y, w) = (self.x, self.y, self.w);
+        let (hot, clicked) = self.interact(id, x, y, w, h);
+        let ha = self.anim.get(id, if hot || dd.open { 1.0 } else { 0.0 });
+        let r = self.s(9.0);
+        self.fill(x, y, w, h, r, mix(self.th.surface, self.th.surface_hot, ha * 0.7), 1.0);
+        let ring = self.anim.get(id + 1, if dd.open { 1.0 } else { 0.0 });
+        if ring > 0.01 {
+            let a = fade(self.th.accent, ring);
+            let t = self.s(1.5);
+            if let Some(cv) = self.cv.as_deref_mut() {
+                cv.rrect_stroke(x, y, w, h, r, t, a, a, 255);
+            }
+        }
+        let c = self.th.text;
+        self.text_mid(label, x + self.s(12.0), y, h, 13.0, FW_NORMAL, c, false);
+        let isz = self.s(16.0);
+        let ic = if dd.open { Ic::ChevronUp } else { Ic::ChevronDown };
+        let ic_c = mix(self.th.muted, self.th.text, ha);
+        self.icon(ic, x + w - isz - self.s(12.0), y + (h - isz) / 2.0, isz, ic_c);
+        if hot {
+            self.cursor = IDC_HAND;
+        }
+        dd.trig = [x, y, x + w, y + h];
+        self.y += h + self.s(8.0);
+        clicked
+    }
+
+    /// The open list of a dropdown, drawn over the page under its box. Call it
+    /// after everything else on the page. `items` are (label, other words to
+    /// search by). Returns the item picked.
+    pub fn dropdown(&mut self, id: u32, dd: &mut Dropdown, items: &[(&str, &str)], sel: usize, font: HFONT, hint: &str, empty: &str) -> Option<usize> {
+        let k = self.anim.get(id, if dd.open { 1.0 } else { 0.0 });
+        if k <= 0.01 {
+            dd.panel = [0.0; 4];
+            return None;
+        }
+        let a = ease_out_cubic(k);
+        let q = from_w(&dd.search.text);
+        dd.hits = (0..items.len()).filter(|&i| matches(items[i].0, &q) || matches(items[i].1, &q)).collect();
+        let n = dd.hits.len();
+        if dd.key != usize::MAX && dd.key >= n {
+            dd.key = n.saturating_sub(1);
+        }
+        let (pad, row, fh) = (self.s(6.0), self.s(ROW), self.s(34.0));
+        let (x0, x1) = (dd.trig[0], dd.trig[2]);
+        let w = x1 - x0;
+        let y0 = dd.trig[3] + self.s(6.0) - (1.0 - a) * self.s(6.0);
+        let room = self.view.1 - y0 - pad * 3.0 - fh - self.s(6.0);
+        // five and a half rows at most, so a cut row shows there's more
+        let rows = (room / row).clamp(2.0, 5.5).min(n.max(1) as f32);
+        let list_h = rows * row;
+        let ph = pad + fh + pad + list_h + pad;
+        dd.panel = [x0, y0, x1, y0 + ph];
+        dd.max_scroll = (n as f32 * row - list_h).max(0.0);
+        if dd.key < n {
+            let ky = dd.key as f32 * row;
+            if ky < dd.scroll {
+                dd.scroll = ky;
+            } else if ky + row > dd.scroll + list_h {
+                dd.scroll = ky + row - list_h;
+            }
+        }
+        dd.scroll = clamp(dd.scroll, 0.0, dd.max_scroll);
+        let mut out = None;
+        if dd.enter {
+            dd.enter = false;
+            if n > 0 {
+                out = Some(dd.hits[if dd.key < n { dd.key } else { 0 }]);
+            }
+        }
+
+        let r = self.s(10.0);
+        let sc = self.sc;
+        let pa = (a * 255.0) as u32;
+        if let Some(cv) = self.cv.as_deref_mut() {
+            cv.shadow(x0, y0 + 6.0 * sc, w, ph, r, 0x70000000, pa, 16.0 * sc);
+            cv.rrect(x0, y0, w, ph, r, 0xFF26272E, 0xFF26272E, pa, 1.0);
+            cv.rrect_stroke(x0, y0, w, ph, r, 1.0 * sc, 0x24FFFFFF, 0x24FFFFFF, pa);
+        }
+
+        // search box, which has the keyboard while the list is open
+        let (sx, sy, sw) = (self.x, self.y, self.w);
+        self.x = x0 + pad;
+        self.y = y0 + pad;
+        self.w = w - pad * 2.0;
+        self.field(id + 1, &mut dd.search, true, font);
+        let isz = self.s(16.0);
+        let mc = fade(self.th.muted, a);
+        if dd.search.text.is_empty() {
+            self.text_mid(hint, x0 + pad + self.s(13.0), y0 + pad, fh, 13.0, FW_NORMAL, mc, false);
+        }
+        self.icon(Ic::Search, x1 - pad - isz - self.s(10.0), y0 + pad + (fh - isz) / 2.0, isz, mc);
+        self.x = sx;
+        self.y = sy;
+        self.w = sw;
+
+        // the list, clipped to its own viewport
+        let ly = y0 + pad + fh + pad;
+        let bars = dd.max_scroll > 0.0;
+        let (rx, rw) = (x0 + pad, w - pad * 2.0 - if bars { self.s(10.0) } else { 0.0 });
+        let cur = self.anim.get(id + 2, dd.scroll);
+        let old_view = self.view;
+        let old_clip = self.cv.as_deref().map(|c| c.clip);
+        self.view = (ly.max(old_view.0), (ly + list_h).min(old_view.1));
+        if let Some(cv) = self.cv.as_deref_mut() {
+            let c = cv.clip;
+            cv.clip = [c[0].max(x0 as i32), c[1].max(ly as i32), c[2].min(x1 as i32), c[3].min((ly + list_h) as i32)];
+        }
+        if n == 0 {
+            self.text_mid(empty, rx + self.s(12.0), ly, row, 13.0, FW_NORMAL, mc, false);
+        }
+        for j in 0..n {
+            let i = dd.hits[j];
+            let ry = ly + j as f32 * row - cur;
+            if ry + row < ly || ry > ly + list_h {
+                continue;
+            }
+            let rid = id + 10 + i as u32;
+            let (hot, clicked) = self.interact(rid, rx, ry, rw, row);
+            let ha = self.anim.get(rid, if hot || dd.key == j { 1.0 } else { 0.0 });
+            if ha > 0.0 {
+                self.fill(rx, ry + self.s(1.0), rw, row - self.s(2.0), self.s(7.0), self.th.surface_hot, ha * a);
+            }
+            let on = i == sel;
+            let tc = fade(self.th.text, a);
+            self.text_mid(items[i].0, rx + self.s(12.0), ry, row, 13.0, if on { FW_SEMIBOLD } else { FW_NORMAL }, tc, false);
+            if on {
+                let ac = fade(self.th.accent, a);
+                self.icon(Ic::Check, rx + rw - isz - self.s(10.0), ry + (row - isz) / 2.0, isz, ac);
+            }
+            if hot {
+                self.cursor = IDC_HAND;
+            }
+            if clicked {
+                out = Some(i);
+            }
+        }
+        self.view = old_view;
+        if let (Some(cv), Some(c)) = (self.cv.as_deref_mut(), old_clip) {
+            cv.clip = c;
+        }
+
+        // scrollbar, which can be dragged
+        if bars {
+            let content = n as f32 * row;
+            let th_h = (list_h * list_h / content).max(self.s(24.0));
+            let ty = ly + (list_h - th_h) * cur / dd.max_scroll;
+            let strip = self.s(12.0);
+            let tid = id + 3;
+            let (hot, _) = self.interact(tid, x1 - strip - self.s(2.0), ly, strip, list_h);
+            if hot && self.inp.pressed {
+                let my = self.inp.my;
+                dd.grab = if my >= ty && my < ty + th_h { my - ty } else { th_h / 2.0 };
+            }
+            let held = *self.active == tid && self.inp.down;
+            if held {
+                let f = clamp((self.inp.my - dd.grab - ly) / (list_h - th_h).max(1.0), 0.0, 1.0);
+                dd.scroll = f * dd.max_scroll;
+            }
+            let ha = self.anim.get(tid, if hot || held { 1.0 } else { 0.0 });
+            let tw = self.s(4.0) + self.s(2.0) * ha;
+            let c = mix(0x50FFFFFF, 0xA0FFFFFF, ha);
+            self.fill(x1 - self.s(8.0) - tw / 2.0, ty, tw, th_h, tw / 2.0, c, a);
+        }
+        out
     }
 }
 
