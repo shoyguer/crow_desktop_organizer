@@ -31,7 +31,10 @@ pub enum Hit {
     Gear,
     Chevron,
     Item(usize),
-    Grip,
+    /// A corner that resizes the card. Bit 0 means right, bit 1 means bottom.
+    Grip(u8),
+    /// The scrollbar strip along the right edge.
+    Scroll,
     Panel,
 }
 
@@ -43,7 +46,10 @@ pub enum Drag {
     /// Moving a folder icon the way the desktop moves its icons: it stays put
     /// while a see-through copy follows the pointer, then it jumps to the drop spot.
     Place,
-    Resize(POINT, i32, i32),
+    /// Corner, cursor start and the card when the resize started.
+    Resize(u8, POINT, RECT),
+    /// Dragging the scrollbar thumb, grabbed this many px below its top.
+    Thumb(i32),
     Item(usize),
     /// Selecting text with the mouse inside a name being edited.
     EditSelect,
@@ -113,11 +119,37 @@ pub struct FolderWin {
     /// Panels only: 1 when fully open, 0 when rolled up to the header.
     pub roll: f32,
     pub grip_hot: bool,
-    /// The pointer is close to the resize corner, so the grip is shown.
-    pub grip_near: bool,
+    /// Corner the pointer is close to, so its grip is shown, or -1.
+    pub grip_near: i8,
     pub chev_hot: bool,
+    /// Scrollbar under the pointer, and how far it has grown for it.
+    pub sb_hot: bool,
+    pub sb_a: f32,
+    /// Cell grid shown while resizing, fading in and out.
+    pub grid_a: f32,
+    /// Card size as drawn, easing toward the real one after a resize.
+    pub aw: f32,
+    pub ah: f32,
+    /// Edges that stay put while the size eases: bit 0 right, bit 1 bottom.
+    pub anchor: u8,
+    /// A finger scrolling the shortcuts on a touch screen.
+    pub pan: Option<crate::uikit::Pan>,
+    /// Selected shortcuts, by file name, and where a Shift range starts.
+    pub sel: Vec<WString>,
+    pub anchor_i: i32,
+    /// Shortcut the arrow keys move from.
+    pub cursor_i: i32,
+    /// The folder has the keyboard (typing filters it, arrows move the selection).
+    pub has_keys: bool,
+    /// How the last press on a shortcut started: bit 0 it was selected, bit 1 Ctrl, bit 2 Shift.
+    pub click: u8,
+    /// Text typed to filter the shortcuts, and which of them match.
+    pub filter: WString,
+    view: Vec<usize>,
+    filter_m: Option<Mask>,
     hdr_px: i32,
     full_px: i32,
+    full_w: i32,
     cache: IconCache,
     keys: Vec<u64>,
     folder_key: u64,
@@ -172,10 +204,26 @@ impl FolderWin {
             speed: 0.0,
             roll: 1.0,
             grip_hot: false,
-            grip_near: false,
+            grip_near: -1,
             chev_hot: false,
+            sb_hot: false,
+            sb_a: 0.0,
+            grid_a: 0.0,
+            aw: 0.0,
+            ah: 0.0,
+            anchor: 0,
+            pan: None,
+            sel: Vec::new(),
+            anchor_i: -1,
+            cursor_i: -1,
+            has_keys: false,
+            click: 0,
+            filter: Vec::new(),
+            view: Vec::new(),
+            filter_m: None,
             hdr_px: 0,
             full_px: 0,
+            full_w: 0,
             cache: IconCache::empty(),
             keys: Vec::new(),
             folder_key: 0,
@@ -263,6 +311,19 @@ impl FolderWin {
         self.t != self.target || abs(self.lid - lid_t) > 0.001 || abs(self.scroll - self.scroll_target) > 0.001
             || abs(self.gear_a - self.gear_target()) > 0.001
             || abs(self.roll - self.roll_target()) > 0.001
+            || self.resizing_card()
+            || abs(self.grid_a - self.grid_target()) > 0.001
+            || abs(self.sb_a - self.sb_target()) > 0.001
+    }
+    /// The card is still easing to its new size.
+    pub fn resizing_card(&self) -> bool {
+        abs(self.aw - self.full_w as f32) > 0.01 || abs(self.ah - self.full_px as f32) > 0.01
+    }
+    fn grid_target(&self) -> f32 {
+        if matches!(self.drag, Drag::Resize(..)) { 1.0 } else { 0.0 }
+    }
+    fn sb_target(&self) -> f32 {
+        if self.sb_hot || matches!(self.drag, Drag::Thumb(_)) { 1.0 } else { 0.0 }
     }
     fn roll_target(&self) -> f32 {
         if self.cfg.mode == Mode::Panel && self.cfg.collapsed { 0.0 } else { 1.0 }
@@ -362,7 +423,9 @@ impl FolderWin {
         let cell_h = s(CELL_TOP) + icon + s(CELL_GAP) + lh * lines + s(CELL_BOT);
         let n = self.items.len() as i32;
         let (cols, rows_vis, rows_total);
-        if self.cfg.mode == Mode::Panel {
+        // Panels keep their size, and so do folders without auto-fit. With it a
+        // folder fits its shortcuts up to that size, except while a corner is dragged.
+        if self.cfg.mode == Mode::Panel || !self.cfg.autofit || matches!(self.drag, Drag::Resize(..)) {
             cols = self.cfg.columns.max(1);
             rows_total = ((n + cols - 1) / cols).max(1);
             rows_vis = self.cfg.rows.max(1);
@@ -392,6 +455,11 @@ impl FolderWin {
         let l = self.layout(g);
         self.hdr_px = l.header;
         self.full_px = l.ph;
+        self.full_w = l.pw;
+        if !self.expanded() || self.aw <= 0.0 {
+            self.aw = l.pw as f32;
+            self.ah = l.ph as f32;
+        }
         unsafe {
             let (bw, bh) = if self.cfg.mode == Mode::Panel { (l.pw, l.ph) } else { (l.box_w, l.box_h) };
             let mut mi = MONITORINFO { cbSize: core::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -418,12 +486,21 @@ impl FolderWin {
                 self.panel = RECT { left: px, top: py, right: px + l.pw, bottom: py + l.ph };
             }
             let u = if self.expanded() {
-                RECT {
+                let mut u = RECT {
                     left: self.icon_box.left.min(self.panel.left),
                     top: self.icon_box.top.min(self.panel.top),
                     right: self.icon_box.right.max(self.panel.right),
                     bottom: self.icon_box.bottom.max(self.panel.bottom),
+                };
+                // room for the card while it eases to a smaller size
+                if !(self.cfg.mode == Mode::Panel && self.cfg.collapsed && self.roll <= 0.001) {
+                    let (x, y, w, h) = self.card();
+                    u.left = u.left.min(x as i32);
+                    u.top = u.top.min(y as i32);
+                    u.right = u.right.max((x + w) as i32 + 1);
+                    u.bottom = u.bottom.max((y + h) as i32 + 1);
                 }
+                u
             } else {
                 self.icon_box
             };
@@ -464,21 +541,33 @@ impl FolderWin {
     /// Current animated panel rect, window-relative.
     pub fn cur_rect(&self) -> (f32, f32, f32, f32) {
         if self.cfg.mode == Mode::Panel {
-            let (bx, by, bw, _) = ir(&self.panel);
-            let l = self.layout_cached();
-            let h = lerp(l.0 as f32, l.1 as f32, ease_in_out_cubic(self.roll));
+            let (bx, by, bw, bh) = self.card();
+            let h = lerp(self.hdr_px as f32, bh, ease_in_out_cubic(self.roll));
             return (bx - self.win.left as f32, by - self.win.top as f32, bw, h);
         }
         let e = self.e();
         let (ax, ay, aw, ah) = ir(&self.icon_box);
-        let (bx, by, bw, bh) = ir(&self.panel);
+        let (bx, by, bw, bh) = self.card();
         let (ox, oy) = (self.win.left as f32, self.win.top as f32);
         (lerp(ax, bx, e) - ox, lerp(ay, by, e) - oy, lerp(aw, bw, e), lerp(ah, bh, e))
     }
 
-    /// (header height, full panel height) from the last placement.
-    fn layout_cached(&self) -> (i32, i32) {
-        (self.hdr_px, self.full_px)
+    /// The open card as drawn, in screen coordinates. It matches the panel
+    /// rect except while its size eases after a resize.
+    fn card(&self) -> (f32, f32, f32, f32) {
+        let (w, h) = (self.aw, self.ah);
+        let p = &self.panel;
+        let hover = self.cfg.mode == Mode::Hover;
+        let x = if hover {
+            (p.left + p.right) as f32 / 2.0 - w / 2.0
+        } else if self.anchor & 1 != 0 {
+            p.right as f32 - w
+        } else {
+            p.left as f32
+        };
+        let up = hover && p.top < self.icon_box.top;
+        let y = if up || self.anchor & 2 != 0 { p.bottom as f32 - h } else { p.top as f32 };
+        (x, y, w, h)
     }
 
     /// Item cell rect, window-relative (before scroll clipping).
@@ -490,16 +579,59 @@ impl FolderWin {
         (x, y)
     }
 
-    /// Whether the pointer (window relative) is near the bottom right corner of
-    /// an open panel. The resize grip only shows up there.
-    pub fn near_grip(&self, g: &Global, pt: POINT) -> bool {
-        if self.cfg.mode != Mode::Panel || self.cfg.locked || self.rolled() {
+    /// Whether corner `c` resizes the card right now.
+    fn corner_ok(&self, _c: u8) -> bool {
+        if self.cfg.locked || self.edit.is_some() {
             return false;
         }
-        let l = self.layout(g);
+        match self.cfg.mode {
+            Mode::Panel => !self.rolled(),
+            Mode::Hover => self.target > 0.5 && self.t >= 0.98,
+        }
+    }
+
+    /// The resizing corner within `reach` logical px of a window relative point.
+    pub fn corner_at(&self, pt: POINT, reach: f32) -> Option<u8> {
         let (rx, ry) = (pt.x + self.win.left - self.panel.left, pt.y + self.win.top - self.panel.top);
-        let near = (44.0 * self.sc) as i32;
-        rx > l.pw - near && ry > l.ph - near && rx < l.pw && ry < l.ph
+        let (pw, ph) = (self.panel.right - self.panel.left, self.panel.bottom - self.panel.top);
+        let r = (reach * self.sc) as i32;
+        let out = (4.0 * self.sc) as i32;
+        let cx = if rx >= -out && rx < r { 0 } else if rx >= pw - r && rx < pw + out { 1 } else { return None };
+        let cy = if ry >= -out && ry < r { 0 } else if ry >= ph - r && ry < ph + out { 2 } else { return None };
+        let c = cx | cy;
+        self.corner_ok(c).then_some(c)
+    }
+
+    /// The corner whose grip should show, or -1.
+    pub fn near_grip(&self, pt: POINT) -> i8 {
+        if !self.expanded() {
+            return -1;
+        }
+        self.corner_at(pt, 44.0).map_or(-1, |c| c as i8)
+    }
+
+    /// Scrollbar track and thumb, window relative: (x, top, height, thumb y, thumb height).
+    pub fn thumb(&self, l: &Lay) -> Option<(f32, f32, f32, f32, f32)> {
+        if l.rows_total <= l.rows_vis {
+            return None;
+        }
+        let sc = self.sc;
+        let x = (self.panel.right - self.win.left) as f32 - 3.0 * sc;
+        let top = (self.panel.top - self.win.top + l.body) as f32 + 4.0 * sc;
+        let track = (l.rows_vis * l.cell_h) as f32 - 8.0 * sc;
+        let th = (track * l.rows_vis as f32 / l.rows_total as f32).max(24.0 * sc).min(track);
+        let max = (l.rows_total - l.rows_vis) as f32;
+        let ty = top + (track - th) * clamp(self.scroll / max, 0.0, 1.0);
+        Some((x, top, track, ty, th))
+    }
+
+    /// Scrolls so the thumb's top sits at window relative `y`.
+    pub fn drag_thumb(&mut self, l: &Lay, y: f32) {
+        let Some((_, top, track, _, th)) = self.thumb(l) else { return };
+        let max = (l.rows_total - l.rows_vis) as f32;
+        let s = clamp((y - top) / (track - th).max(1.0), 0.0, 1.0) * max;
+        self.scroll = s;
+        self.scroll_target = s;
     }
 
     pub fn hit(&self, g: &Global, pt: POINT) -> Hit {
@@ -512,18 +644,24 @@ impl FolderWin {
         if !self.expanded() || (self.cfg.mode == Mode::Hover && self.t < 0.98 && self.target < 0.5) {
             return if inside(&self.icon_box) { Hit::Icon } else { Hit::None };
         }
+        let (px, py) = (pt.x as f32, pt.y as f32);
+        let (gx, gy, gw, gh) = self.gear_rect(&l);
+        let on_gear = px >= gx && px < gx + gw && py >= gy && py < gy + gh;
+        if !on_gear {
+            if let Some(c) = self.corner_at(pt, 16.0) {
+                return Hit::Grip(c);
+            }
+        }
         if !inside(&self.panel) {
             return if inside(&self.icon_box) { Hit::Icon } else { Hit::None };
         }
         let (rx, ry) = (pt.x + self.win.left - self.panel.left, pt.y + self.win.top - self.panel.top);
-        let grip = (18.0 * self.sc) as i32;
-        if self.cfg.mode == Mode::Panel && !self.rolled() && rx > l.pw - grip && ry > l.ph - grip {
-            return Hit::Grip;
+        let rows_h = l.rows_vis * l.cell_h;
+        if l.rows_total > l.rows_vis && !self.rolled() && rx >= l.pw - (12.0 * self.sc) as i32 && ry >= l.body && ry < l.body + rows_h {
+            return Hit::Scroll;
         }
         if ry < l.header {
-            let (gx, gy, gw, gh) = self.gear_rect(&l);
-            let (px, py) = (pt.x as f32, pt.y as f32);
-            if px >= gx && px < gx + gw && py >= gy && py < gy + gh {
+            if on_gear {
                 return Hit::Gear;
             }
             if self.cfg.mode == Mode::Panel {
@@ -592,6 +730,16 @@ impl FolderWin {
         } else if self.lid > lt {
             self.lid = (self.lid - ls).max(lt);
         }
+        let k = clamp(dt / 50.0, 0.25, 1.0);
+        for (v, to) in [(&mut self.aw, self.full_w as f32), (&mut self.ah, self.full_px as f32)] {
+            *v += (to - *v) * k;
+            if abs(to - *v) < 0.5 {
+                *v = to;
+            }
+        }
+        let (gt, st) = (self.grid_target(), self.sb_target());
+        self.grid_a = if self.grid_a < gt { (self.grid_a + dt / 140.0).min(gt) } else { (self.grid_a - dt / 220.0).max(gt) };
+        self.sb_a = if self.sb_a < st { (self.sb_a + dt / 110.0).min(st) } else { (self.sb_a - dt / 180.0).max(st) };
         let d = self.scroll_target - self.scroll;
         if abs(d) > 0.001 {
             let k = clamp(dt / 90.0, 0.0, 1.0);
@@ -815,6 +963,10 @@ impl FolderWin {
             let bg = if self.cfg.bg != 0 { self.cfg.bg } else { g.bg };
             cv.rrect(rx, ry, rw, rh, r, bg, bg, pa, 1.0);
             cv.rrect_stroke(rx, ry, rw, rh, r, 1.0 * sc, g.border, (g.border & 0x00FF_FFFF) | ((g.border >> 25) << 24), pa);
+            if self.grid_a > 0.001 {
+                let acc = crate::uikit::ACCENT;
+                cv.rrect_stroke(rx, ry, rw, rh, r, 1.5 * sc, acc, acc, (ease_out_cubic(self.grid_a) * 170.0) as u32);
+            }
 
             let (px0, py0) = (self.panel.left as f32 - ox, self.panel.top as f32 - oy);
             // ---- Header. It is set apart by color, surface and type instead of a divider line.
@@ -932,15 +1084,35 @@ impl FolderWin {
                 };
                 cv.rrect(cx as f32 - 1.5 * sc, cy as f32 + 8.0 * sc, 3.0 * sc, l.cell_h as f32 - 16.0 * sc, 1.5 * sc, 0xFFFFFFFF, 0xFFFFFFFF, 200, 1.0);
             }
-            // scrollbar
-            if l.rows_total > l.rows_vis {
-                let track = (bot - top) as f32 - 8.0 * sc;
-                let frac = l.rows_vis as f32 / l.rows_total as f32;
-                let pos = self.scroll / (l.rows_total - l.rows_vis) as f32;
-                let hgt = track * frac;
-                let sx = px0 + l.pw as f32 - 6.0 * sc;
-                let sy = top as f32 + 4.0 * sc + (track - hgt) * pos;
-                cv.rrect(sx, sy, 3.0 * sc, hgt, 1.5 * sc, 0x60FFFFFF, 0x60FFFFFF, (ta * 255.0) as u32, 1.0);
+            // Cell grid while a corner is dragged, in Crow's accent so it reads on any folder color
+            if self.grid_a > 0.001 {
+                let ga = ease_out_cubic(self.grid_a);
+                let acc = crate::uikit::ACCENT;
+                let (gx, gy) = (px0 + l.pad as f32, py0 + l.body as f32);
+                let (cw, ch) = (l.cell_w as f32, l.cell_h as f32);
+                let (gw, gh) = (l.cols as f32 * cw, l.rows_vis as f32 * ch);
+                let la = (ga * 95.0) as u32;
+                let clear = acc & 0x00FF_FFFF;
+                for c in 1..l.cols {
+                    // fades out toward both ends
+                    let x = gx + c as f32 * cw - 0.5 * sc;
+                    cv.rrect(x, gy, 1.0 * sc, gh / 2.0, 0.0, clear, acc, la, 1.0);
+                    cv.rrect(x, gy + gh / 2.0, 1.0 * sc, gh / 2.0, 0.0, acc, clear, la, 1.0);
+                }
+                for r in 1..l.rows_vis {
+                    let y = gy + r as f32 * ch - 0.5 * sc;
+                    cv.rrect(gx + 8.0 * sc, y, gw - 16.0 * sc, 1.0 * sc, 0.0, acc, acc, la, 1.0);
+                }
+            }
+            // scrollbar, which grows a little under the pointer so it's easy to grab
+            if let Some((x, top, track, ty, th)) = self.thumb(&l) {
+                let k = ease_out_cubic(self.sb_a);
+                let w = (3.0 + 3.0 * k) * sc;
+                if k > 0.0 {
+                    cv.rrect(x - 6.0 * sc, top, 6.0 * sc, track, 3.0 * sc, 0x1AFFFFFF, 0x1AFFFFFF, (k * ta * 255.0) as u32, 1.0);
+                }
+                let c = mix(0x60FFFFFF, 0xB4FFFFFF, k);
+                cv.rrect(x - w, ty, w, th, w / 2.0, c, c, (ta * 255.0) as u32, 1.0);
             }
             cv.reset_clip();
             // settings button, fading in when the mouse is near the header
@@ -985,24 +1157,62 @@ impl FolderWin {
                 let c = if self.chev_hot { g.title } else { mix(g.text, 0xFF808080, 0.35) };
                 cv.mask(&m, isz, isz, (cx + (cw - isz as f32) / 2.0) as i32, (cy + (ch - isz as f32) / 2.0) as i32, pm(c, (self.gear_a * 255.0) as u32));
             }
-            // Resize grip: two short diagonal strokes tucked inside the rounded corner.
-            // It stays hidden until the pointer gets close to the corner.
-            let resizing = matches!(self.drag, Drag::Resize(..));
-            if self.cfg.mode == Mode::Panel && !self.cfg.locked && !self.rolled() && (self.grip_near || self.grip_hot || resizing) {
+            // Resize grip: two short diagonal strokes in the bottom corner near the
+            // pointer. The top corners resize too, without a grip.
+            let resizing = match self.drag {
+                Drag::Resize(c, ..) => c as i8,
+                _ => -1,
+            };
+            let corner = if resizing >= 0 { resizing } else { self.grip_near };
+            if corner >= 0 && corner & 2 != 0 && e > 0.9 && !self.rolled() {
+                let c = corner as u8;
                 let s = (14.0 * sc).max(10.0) as i32;
                 let inset = (g.radius as f32 * sc) * 0.29 + 4.0 * sc;
-                let x0 = (px0 + l.pw as f32 - inset - s as f32) as i32;
-                let y0 = (py0 + l.ph as f32 - inset - s as f32) as i32;
+                let (cx, cy, cw, chh) = self.cur_rect();
+                let x0 = if c & 1 != 0 { cx + cw - inset - s as f32 } else { cx + inset };
+                let y0 = if c & 2 != 0 { cy + chh - inset - s as f32 } else { cy + inset };
                 let k = s as f32;
+                let q = |x: f32, y: f32| crate::raster::p(if c & 1 != 0 { x } else { k - x }, if c & 2 != 0 { y } else { k - y });
                 let mut ph = crate::raster::Path::new(crate::raster::Mat::ID);
-                ph.move_to(crate::raster::p(k * 0.15, k * 0.95));
-                ph.line_to(crate::raster::p(k * 0.95, k * 0.15));
-                ph.move_to(crate::raster::p(k * 0.55, k * 0.95));
-                ph.line_to(crate::raster::p(k * 0.95, k * 0.55));
+                ph.move_to(q(k * 0.15, k * 0.95));
+                ph.line_to(q(k * 0.95, k * 0.15));
+                ph.move_to(q(k * 0.55, k * 0.95));
+                ph.line_to(q(k * 0.95, k * 0.55));
                 let st = ph.stroke(1.4 * sc, true);
                 let cov = crate::raster::rasterize(&st, s as usize, s as usize);
-                let c = if self.grip_hot || resizing { 0xC8FFFFFF } else { 0x5CFFFFFF };
-                cv.mask(&cov.a, s, s, x0, y0, pm(c, 255));
+                let col = if self.grip_hot || resizing >= 0 { 0xC8FFFFFF } else { 0x5CFFFFFF };
+                cv.mask(&cov.a, s, s, x0 as i32, y0 as i32, pm(col, 255));
+            }
+            // columns by rows while resizing
+            if self.grid_a > 0.001 {
+                let ga = ease_out_cubic(self.grid_a);
+                let acc = crate::uikit::ACCENT;
+                let mut t = alloc::string::String::new();
+                fmt_int(l.cols as i64, &mut t);
+                t.push_str(" × ");
+                fmt_int(l.rows_vis as i64, &mut t);
+                let f = fonts.get(&g.font, (g.font_size as f32 * sc) as i32, FW_SEMIBOLD);
+                let m = text::render(&to_w(&t), f, (120.0 * sc) as i32, 1, false);
+                let (cx, cy, cw, chh) = self.cur_rect();
+                let (bw, bh) = (m.w as f32 + 20.0 * sc, m.h as f32 + 8.0 * sc);
+                let bx = cx + (cw - bw) / 2.0;
+                let by = cy + chh - bh - 10.0 * sc;
+                cv.rrect(bx, by, bw, bh, bh / 2.0, 0xE61B1C20, 0xE61B1C20, (ga * 255.0) as u32, 1.0);
+                cv.rrect_stroke(bx, by, bw, bh, bh / 2.0, 1.0 * sc, acc, acc, (ga * 150.0) as u32);
+                cv.mask(&m.a, m.w, m.h, (bx + 10.0 * sc) as i32, (by + 4.0 * sc) as i32, pm(acc, (ga * 255.0) as u32));
+            }
+            // corners stay grabbable over their rounded, see-through edge
+            if e > 0.9 {
+                let (a, b) = (self.panel.left - self.win.left, self.panel.top - self.win.top);
+                let (pw, ph) = (self.panel.right - self.panel.left, self.panel.bottom - self.panel.top);
+                let (r, out) = ((16.0 * sc) as i32, (4.0 * sc) as i32);
+                for c in 0..4u8 {
+                    if self.corner_ok(c) {
+                        let x = if c & 1 != 0 { a + pw - r } else { a - out };
+                        let y = if c & 2 != 0 { b + ph - r } else { b - out };
+                        cv.hit_fill(x, y, x + r + out, y + r + out);
+                    }
+                }
             }
             if opening && self.cfg.mode == Mode::Hover {
                 // keep the whole target area hit-testable while open
