@@ -14,6 +14,11 @@ pub const T_GHOST: usize = 11;
 /// Posted to the host window to handle a drop after Explorer's drag loop ends.
 pub const WM_CROW_DROP: u32 = WM_USER + 0x44;
 
+/// Diagonal resize cursor that matches a corner.
+fn corner_cursor(c: u8) -> usize {
+    if c == 0 || c == 3 { IDC_SIZENWSE } else { IDC_SIZENESW }
+}
+
 fn track_leave(h: HWND) {
     let mut t = TRACKMOUSEEVENT { cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
     unsafe { TrackMouseEvent(&mut t) };
@@ -93,9 +98,17 @@ impl App {
                             f.drag = Drag::Move(start, POINT { x: f.cfg.x, y: f.cfg.y });
                         }
                     }
-                    Hit::Grip => {
+                    Hit::Grip(c) => {
+                        // start from what's on screen, so nothing jumps
                         let l = f.layout(&self.g);
-                        f.drag = Drag::Resize(start, l.pw, l.ph);
+                        f.cfg.columns = l.cols;
+                        f.cfg.rows = l.rows_vis;
+                        f.drag = Drag::Resize(c, start, f.panel);
+                        if f.cfg.mode == Mode::Panel {
+                            f.anchor = (c & 1 == 0) as u8 | ((c & 2 == 0) as u8) << 1;
+                        }
+                        unsafe { KillTimer(hwnd, T_CLOSE) };
+                        self.relayout(i);
                     }
                     Hit::Item(j) if f.edit.is_none() => {
                         f.drag = Drag::Item(j);
@@ -128,16 +141,36 @@ impl App {
                     crate::blur::restack(f);
                 }
             }
-            Drag::Resize(start, w0, h0) => {
+            Drag::Resize(c, start, r0) => {
+                // The size snaps to whole cells, switching halfway through each one.
                 let f = &mut self.wins[i];
                 let l = f.layout(&self.g);
-                let w = w0 + sp.x - start.x;
-                let h = h0 + sp.y - start.y;
-                let cols = ((w - l.pad * 2 + l.cell_w / 2) / l.cell_w).clamp(1, 16);
-                let rows = ((h - l.body - l.pad + l.cell_h / 2) / l.cell_h).clamp(1, 12);
+                let (dx, dy) = (sp.x - start.x, sp.y - start.y);
+                // a folder grows on both sides of its icon, so its edge moves half as fast
+                let k = if f.cfg.mode == Mode::Hover { 2 } else { 1 };
+                let w = (r0.right - r0.left) + if c & 1 != 0 { dx } else { -dx } * k;
+                let h = (r0.bottom - r0.top) + if c & 2 != 0 { dy } else { -dy };
+                // never past the edge of the screen
+                let wa = crate::popup::work_area(POINT { x: (r0.left + r0.right) / 2, y: r0.top });
+                let m = (8.0 * f.sc) as i32;
+                let room_w = if k == 2 { wa.right - wa.left - m * 2 } else if c & 1 != 0 { wa.right - r0.left } else { r0.right - wa.left };
+                // a panel grows toward the dragged corner, a folder away from its icon
+                let down = if k == 2 { r0.top >= f.icon_box.top } else { c & 2 != 0 };
+                let room_h = if down { wa.bottom - m - r0.top } else { r0.bottom - wa.top - m };
+                let cols = ((w - l.pad * 2 + l.cell_w / 2) / l.cell_w).min((room_w - l.pad * 2) / l.cell_w).clamp(1, 16);
+                let rows = ((h - l.body - l.pad + l.cell_h / 2) / l.cell_h).min((room_h - l.body - l.pad) / l.cell_h).clamp(1, 12);
                 if cols != f.cfg.columns || rows != f.cfg.rows {
                     f.cfg.columns = cols;
                     f.cfg.rows = rows;
+                    if f.cfg.mode == Mode::Panel {
+                        // the opposite corner stays where it is
+                        if c & 1 == 0 {
+                            f.cfg.x = r0.right - (cols * l.cell_w + l.pad * 2);
+                        }
+                        if c & 2 == 0 {
+                            f.cfg.y = r0.bottom - (l.body + rows * l.cell_h + l.pad);
+                        }
+                    }
                     self.relayout(i);
                 }
             }
@@ -160,13 +193,14 @@ impl App {
                 let in_header = matches!(h, Hit::Header | Hit::Title | Hit::Gear | Hit::Chevron);
                 let gear_hot = h == Hit::Gear;
                 let chev_hot = h == Hit::Chevron;
-                let grip_hot = h == Hit::Grip;
-                let grip_near = self.wins[i].near_grip(&self.g, p);
+                let grip_hot = matches!(h, Hit::Grip(_));
+                let sb_hot = h == Hit::Scroll;
+                let grip_near = self.wins[i].near_grip(p);
                 let open = self.popup_open_for(self.wins[i].cfg.id);
                 let f = &mut self.wins[i];
                 let gear_on = in_header || open;
                 let changed = hv != f.hover || gear_hot != f.gear_hot || gear_on != f.gear_on
-                    || chev_hot != f.chev_hot || grip_hot != f.grip_hot || grip_near != f.grip_near;
+                    || chev_hot != f.chev_hot || grip_hot != f.grip_hot || grip_near != f.grip_near || sb_hot != f.sb_hot;
                 f.hover = hv;
                 f.gear_hot = gear_hot;
                 f.chev_hot = chev_hot;
@@ -194,7 +228,8 @@ impl App {
         f.gear_hot = false;
         f.chev_hot = false;
         f.grip_hot = false;
-        f.grip_near = false;
+        f.grip_near = -1;
+        f.sb_hot = false;
         f.gear_on = open;
         if f.cfg.mode == Mode::Hover && f.target > 0.0 && !open && f.edit.is_none() {
             unsafe { SetTimer(hwnd, T_CLOSE, self.g.close_delay.max(1), 0) };
@@ -343,7 +378,16 @@ impl App {
                 }
                 self.render(i);
             }
-            Drag::Move(..) | Drag::Resize(..) => self.save(),
+            Drag::Move(..) => self.save(),
+            Drag::Resize(..) => {
+                // a folder fits its shortcuts again, up to the new size
+                if !self.wins[i].resizing_card() {
+                    self.wins[i].anchor = 0;
+                }
+                self.relayout(i);
+                self.save();
+            }
+            Drag::Thumb(_) => self.render(i),
             Drag::Place => {
                 let at = POINT { x: sp.x + self.ghost_off.x, y: sp.y + self.ghost_off.y };
                 self.destroy_ghost();
@@ -418,9 +462,18 @@ impl App {
                 self.end_item_drag();
                 self.render(i);
             }
-            Drag::Move(..) | Drag::Resize(..) => {
+            Drag::Move(..) => {
                 self.wins[i].drag = Drag::None;
                 self.save();
+            }
+            Drag::Resize(..) => {
+                self.wins[i].drag = Drag::None;
+                self.relayout(i);
+                self.save();
+            }
+            Drag::Thumb(_) => {
+                self.wins[i].drag = Drag::None;
+                self.render(i);
             }
             Drag::Place => {
                 self.wins[i].drag = Drag::None;
@@ -461,12 +514,13 @@ impl App {
         let id = match f.drag {
             Drag::Move(..) => IDC_SIZEALL,
             Drag::Place => IDC_ARROW,
-            Drag::Resize(..) => IDC_SIZENWSE,
+            Drag::Resize(c, ..) => corner_cursor(c),
+            Drag::Thumb(_) => IDC_ARROW,
             Drag::EditSelect => IDC_IBEAM,
             _ => match f.hit(&self.g, p) {
                 Hit::Item(_) | Hit::Gear | Hit::Chevron => IDC_HAND,
                 Hit::Title => IDC_IBEAM,
-                Hit::Grip if !f.cfg.locked => IDC_SIZENWSE,
+                Hit::Grip(c) => corner_cursor(c),
                 _ => IDC_ARROW,
             },
         };
