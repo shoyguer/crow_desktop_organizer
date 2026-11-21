@@ -174,6 +174,13 @@ impl App {
                     self.relayout(i);
                 }
             }
+            Drag::Thumb(grab) => {
+                let f = &mut self.wins[i];
+                let l = f.layout(&self.g);
+                f.drag_thumb(&l, (p.y - grab) as f32);
+                f.hover = -1;
+                self.render(i);
+            }
             Drag::Item(_) => self.drag_item_move(sp),
             Drag::Place => self.move_ghost(sp),
             Drag::EditSelect => {
@@ -206,6 +213,7 @@ impl App {
                 f.chev_hot = chev_hot;
                 f.grip_hot = grip_hot;
                 f.grip_near = grip_near;
+                f.sb_hot = sb_hot;
                 f.gear_on = gear_on;
                 if changed && !f.animating() {
                     self.render(i);
@@ -326,6 +334,44 @@ impl App {
                 return;
             }
             self.commit_edit(i, true);
+        }
+        let f = &mut self.wins[i];
+        if h == Hit::Scroll {
+            // grab the thumb where it was pressed, or bring its middle to the pointer
+            let l = f.layout(&self.g);
+            if let Some((_, _, _, ty, th)) = f.thumb(&l) {
+                let y = p.y as f32;
+                let grab = if y >= ty && y < ty + th { y - ty } else { th / 2.0 };
+                f.drag = Drag::Thumb(grab as i32);
+                f.drag_thumb(&l, y - grab);
+                unsafe { SetCapture(f.hwnd) };
+                self.render(i);
+                return;
+            }
+        }
+        // A click selects, like on the desktop. Ctrl adds or removes one and
+        // Shift selects a range. Opening takes a double click.
+        match h {
+            Hit::Item(j) => {
+                let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+                let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
+                self.own_selection(i);
+                let f = &mut self.wins[i];
+                let was = f.is_sel(j);
+                f.click = was as u8 | (ctrl as u8) << 1 | (shift as u8) << 2;
+                if shift {
+                    f.select_range(j);
+                } else if ctrl {
+                    if !was {
+                        f.toggle_sel(j);
+                    }
+                } else if !was {
+                    f.select_only(j);
+                }
+                self.take_keys(i);
+            }
+            Hit::Panel => self.take_keys(i),
+            _ => {}
         }
         let f = &mut self.wins[i];
         f.drag = Drag::Pending(h, sp);
@@ -492,11 +538,71 @@ impl App {
         }
         let l = f.layout(&self.g);
         let max = (l.rows_total - l.rows_vis).max(0) as f32;
+        // one row per wheel notch, and touchpads scroll by fractions of a row
         let t = clamp(f.scroll_target - delta as f32 / 120.0, 0.0, max);
         if t != f.scroll_target {
-            f.scroll_target = round(t);
+            f.scroll_target = t;
             f.hover = -1;
         }
+    }
+
+    /// A finger touched the folder. Over scrollable shortcuts it may become a scroll.
+    pub fn touch_down(&mut self, i: usize, sp: POINT) {
+        let f = &mut self.wins[i];
+        f.pan = None;
+        if !f.expanded() || f.rolled() {
+            return;
+        }
+        let l = f.layout(&self.g);
+        let ry = sp.y - f.panel.top;
+        if l.rows_total > l.rows_vis && in_rect(&f.panel, sp) && ry >= l.body && ry < l.body + l.rows_vis * l.cell_h {
+            f.pan = Some(crate::uikit::Pan::new(sp.x, sp.y, f.scroll, 0));
+        }
+    }
+
+    /// The finger moved. Returns true when Crow handled it as a scroll.
+    pub fn touch_move(&mut self, i: usize, sp: POINT) -> bool {
+        let slop = (10.0 * self.wins[i].sc) as i32;
+        let f = &mut self.wins[i];
+        let Some(pan) = f.pan.as_mut() else { return false };
+        let Some(dy) = pan.update(sp.x, sp.y, slop) else { return pan.pending() };
+        let s0 = pan.s0;
+        let was = f.drag;
+        let pressed = !matches!(was, Drag::None);
+        let l = f.layout(&self.g);
+        let max = (l.rows_total - l.rows_vis).max(0) as f32;
+        f.scroll = clamp(s0 - dy / l.cell_h as f32, 0.0, max);
+        f.scroll_target = f.scroll;
+        f.hover = -1;
+        f.press = -1;
+        if pressed {
+            // the press turned into a scroll, so it no longer opens or drags anything
+            f.drag = Drag::None;
+            unsafe { ReleaseCapture() };
+            if matches!(was, Drag::Item(_)) {
+                self.end_item_drag();
+            }
+        }
+        self.render(i);
+        true
+    }
+
+    /// The finger lifted. After a scroll the content glides on for a moment.
+    pub fn touch_up(&mut self, i: usize) -> bool {
+        let f = &mut self.wins[i];
+        let Some(pan) = f.pan.take() else { return false };
+        if !pan.on {
+            return false;
+        }
+        let l = f.layout(&self.g);
+        let max = (l.rows_total - l.rows_vis).max(0) as f32;
+        f.scroll_target = clamp(f.scroll - pan.vel * 260.0 / l.cell_h as f32, 0.0, max);
+        f.drag = Drag::None;
+        f.press = -1;
+        unsafe { ReleaseCapture() };
+        self.render(i);
+        self.close_if_abandoned();
+        true
     }
 
     pub fn on_cursor(&mut self, i: usize) -> bool {
