@@ -165,6 +165,10 @@ pub struct FolderWin {
     canvas: Option<Canvas>,
 }
 
+fn luma(c: u32) -> u32 {
+    (((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 150 + (c & 255) * 29) >> 8
+}
+
 fn ir(r: &RECT) -> (f32, f32, f32, f32) {
     (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32)
 }
@@ -977,6 +981,9 @@ impl FolderWin {
             let hdr = l.header as f32;
             let full = [rx as i32, ry as i32, (rx + rw) as i32, (ry + rh) as i32];
             cv.set_clip(full[0], full[1], full[2], full[3]);
+            let band_a = (k * 2.8 * 255.0).clamp(40.0, 235.0) as u32;
+            // a bright band gets dark text so the title stays readable
+            let title_c = if hs == 1 && luma(mix(bg | 0xFF00_0000, acc | 0xFF00_0000, band_a as f32 / 255.0)) > 150 { 0xFF16171A } else { g.title };
             match hs {
                 0 => {
                     // Tint. The folder color fades down from the top edge.
@@ -984,14 +991,15 @@ impl FolderWin {
                     cv.rrect(rx, ry, rw, hdr, r, acc | a << 24, acc, pa, 1.0);
                 }
                 1 => {
-                    // Band. The header is a slightly lighter surface and the content sits on the darker base.
-                    let a = (k * 0.45 * 255.0) as u32;
+                    // Band. A solid strip of the folder color with a clean edge under it.
+                    let a = band_a;
+                    let (top, bot) = (acc | a << 24, acc | (a * 4 / 5) << 24);
                     if rh > hdr + r {
                         cv.set_clip(full[0], full[1], full[2], ((py0 + hdr) as i32).min(full[3]));
-                        cv.rrect(rx, ry, rw, hdr + r + 2.0, r, 0x00FF_FFFF | a << 24, 0x00FF_FFFF | (a * 2 / 3) << 24, pa, 1.0);
+                        cv.rrect(rx, ry, rw, hdr + r + 2.0, r, top, bot, pa, 1.0);
                         cv.set_clip(full[0], full[1], full[2], full[3]);
                     } else {
-                        cv.rrect(rx, ry, rw, rh, r, 0x00FF_FFFF | a << 24, 0x00FF_FFFF | (a * 2 / 3) << 24, pa, 1.0);
+                        cv.rrect(rx, ry, rw, rh, r, top, bot, pa, 1.0);
                     }
                 }
                 2 => {
@@ -1009,14 +1017,18 @@ impl FolderWin {
                 let tx = (gx + gsz + 10.0 * sc) as i32;
                 let ty = (gy + (gsz - m.h as f32) / 2.0) as i32;
                 let a = clamp((e - 0.45) / 0.55, 0.0, 1.0);
-                cv.mask(&m.a, m.w, m.h, tx, ty, pm(g.title, (ease_out_cubic(a) * 255.0) as u32));
+                cv.mask(&m.a, m.w, m.h, tx, ty, pm(title_c, (ease_out_cubic(a) * 255.0) as u32));
             }
             if let Some(m) = &self.count {
                 // Item count in a quiet pill, with lower contrast because it is secondary
                 let (bw, bh) = (m.w as f32 + 14.0 * sc, m.h as f32 + 4.0 * sc);
                 let bx = px0 + l.pw as f32 - l.pad as f32 - bw - 30.0 * sc;
                 let by = py0 + (hdr - bh) / 2.0;
-                let pc = if hs == 0 { acc | 0x3800_0000 } else { 0x1CFF_FFFF };
+                let pc = match hs {
+                    0 => acc | 0x3800_0000,
+                    1 => 0x3000_0000,
+                    _ => 0x1CFF_FFFF,
+                };
                 cv.rrect(bx, by, bw, bh, bh / 2.0, pc, pc, (ta * 255.0) as u32, 1.0);
                 cv.mask(&m.a, m.w, m.h, (bx + 7.0 * sc) as i32, (by + 2.0 * sc) as i32, pm(g.text, (ta * 185.0) as u32));
             }
