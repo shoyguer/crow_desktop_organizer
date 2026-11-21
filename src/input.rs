@@ -239,7 +239,7 @@ impl App {
         f.grip_near = -1;
         f.sb_hot = false;
         f.gear_on = open;
-        if f.cfg.mode == Mode::Hover && f.target > 0.0 && !open && f.edit.is_none() {
+        if f.cfg.mode == Mode::Hover && f.target > 0.0 && !open && f.edit.is_none() && !f.filtering() {
             unsafe { SetTimer(hwnd, T_CLOSE, self.g.close_delay.max(1), 0) };
         }
         if rerender && !f.animating() {
@@ -284,7 +284,7 @@ impl App {
                 let f = &self.wins[i];
                 let c = cursor();
                 let inside = in_rect(&f.panel, c) || in_rect(&f.icon_box, c);
-                if !inside && f.drag == Drag::None && !open && f.edit.is_none() && self.drag_src.is_none() {
+                if !inside && f.drag == Drag::None && !open && f.edit.is_none() && !f.filtering() && self.drag_src.is_none() {
                     self.collapse(i);
                 } else if !inside {
                     unsafe { SetTimer(hwnd, T_CLOSE, self.g.close_delay.max(1), 0) };
@@ -379,9 +379,75 @@ impl App {
             f.press = j as i32;
         }
         unsafe { SetCapture(f.hwnd) };
-        if f.press >= 0 {
-            self.render(i);
+        self.render(i);
+    }
+
+    /// Only one folder has selected shortcuts at a time.
+    fn own_selection(&mut self, i: usize) {
+        for k in 0..self.wins.len() {
+            if k != i && self.wins[k].clear_sel() {
+                self.render(k);
+            }
         }
+    }
+
+    /// Clears every selection and filter, when something outside Crow takes over.
+    pub fn unselect_all(&mut self) {
+        for k in 0..self.wins.len() {
+            let had = self.wins[k].clear_sel();
+            if self.wins[k].filtering() {
+                self.wins[k].filter.clear();
+                self.wins[k].refilter();
+                self.relayout(k);
+            } else if had {
+                self.render(k);
+            }
+        }
+    }
+
+    /// Gives folder `i` the keyboard: typing filters it and the arrow keys move the selection.
+    pub fn take_keys(&mut self, i: usize) {
+        let f = &mut self.wins[i];
+        if f.has_keys {
+            return;
+        }
+        f.has_keys = true;
+        let h = f.hwnd;
+        unsafe {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            SetWindowLongPtrW(h, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE) as isize);
+            SetForegroundWindow(h);
+            SetFocus(h);
+        }
+        // a panel stays on the desktop layer while it has the keyboard
+        if self.wins[i].cfg.mode == Mode::Panel {
+            self.sink(h);
+        }
+    }
+
+    /// Folder `i` lost the keyboard to window `to`.
+    pub fn drop_keys(&mut self, i: usize, to: HWND) {
+        let f = &mut self.wins[i];
+        if !f.has_keys {
+            return;
+        }
+        f.has_keys = false;
+        let h = f.hwnd;
+        unsafe {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE) as isize);
+        }
+        // the filter stays while a Crow menu or popover is open on it
+        if !self.is_ours(to) && self.wins[i].filtering() {
+            let f = &mut self.wins[i];
+            f.filter.clear();
+            f.refilter();
+            self.relayout(i);
+        }
+        if self.wins[i].cfg.mode == Mode::Panel {
+            self.sink(h);
+        }
+        self.close_if_abandoned();
     }
 
     pub fn on_up(&mut self, i: usize, p: POINT) {
@@ -396,9 +462,21 @@ impl App {
                 let now = self.wins[i].hit(&self.g, p);
                 match (hit, now) {
                     (Hit::Item(a), Hit::Item(b)) if a == b && press == a as i32 => {
-                        let path = self.wins[i].item_path(a);
-                        store::launch(&path);
-                        self.collapse(i);
+                        // a plain click on a selected shortcut keeps only that one, Ctrl takes it out
+                        let f = &mut self.wins[i];
+                        let c = f.click;
+                        if c & 1 != 0 && c & 4 == 0 {
+                            if c & 2 != 0 {
+                                f.toggle_sel(a);
+                            } else {
+                                f.select_only(a);
+                            }
+                        }
+                    }
+                    (Hit::Panel, Hit::Panel) => {
+                        if unsafe { GetKeyState(VK_CONTROL) } >= 0 {
+                            self.wins[i].clear_sel();
+                        }
                     }
                     (Hit::Icon, Hit::Icon) => {
                         if self.wins[i].target == 0.0 {
@@ -460,7 +538,7 @@ impl App {
             let open = self.popup_open_for(self.wins[k].cfg.id);
             let f = &self.wins[k];
             if f.cfg.mode == Mode::Hover && f.target > 0.0 && f.edit.is_none() && !open && f.drag == Drag::None
-                && !in_rect(&f.panel, c) && !in_rect(&f.icon_box, c)
+                && !f.filtering() && !in_rect(&f.panel, c) && !in_rect(&f.icon_box, c)
             {
                 unsafe { SetTimer(f.hwnd, T_CLOSE, self.g.close_delay.max(1), 0) };
             }
@@ -480,10 +558,21 @@ impl App {
             self.render(i);
             return;
         }
+        let h = self.wins[i].hit(&self.g, p);
         // double-clicking a panel header rolls it up or down
-        if self.wins[i].cfg.mode == Mode::Panel && self.wins[i].hit(&self.g, p) == Hit::Header {
+        if self.wins[i].cfg.mode == Mode::Panel && h == Hit::Header {
             self.toggle_collapse(i);
             return;
+        }
+        // double-clicking a shortcut opens it, or all the selected ones
+        if let Hit::Item(j) = h {
+            if self.wins[i].edit.is_none() {
+                let t = self.targets(i, j);
+                self.wins[i].drag = Drag::None;
+                self.wins[i].press = -1;
+                self.open_items(i, &t);
+                return;
+            }
         }
         self.on_down(i, p);
     }
@@ -496,6 +585,13 @@ impl App {
             Hit::Item(j) => Some(j),
             _ => None,
         };
+        if let Some(j) = item {
+            if !self.wins[i].is_sel(j) {
+                self.own_selection(i);
+                self.wins[i].select_only(j);
+                self.render(i);
+            }
+        }
         let sp = self.screen(i, p);
         self.open_menu(i, item, sp);
     }
@@ -656,6 +752,19 @@ impl App {
         cv.clear(0);
         cv.rrect(pad as f32, pad as f32 + 4.0 * sc, size as f32, size as f32, size as f32 * 0.25, 0x60000000, 0x60000000, 255, 10.0 * sc);
         cv.blit(&px, s, s, pad as f32, pad as f32, size as f32, size as f32, 235);
+        // how many are moving, when it's more than one
+        let n = if self.wins[i].is_sel(j) { self.wins[i].sel.len() } else { 1 };
+        if n > 1 {
+            let mut t = alloc::string::String::new();
+            fmt_int(n as i64, &mut t);
+            let f = self.fonts.get(&self.g.font, (12.0 * sc) as i32, FW_SEMIBOLD);
+            let m = crate::text::render(&to_w(&t), f, (60.0 * sc) as i32, 1, false);
+            let d = (m.w as f32 + 12.0 * sc).max(22.0 * sc);
+            let (bx, by) = (dim as f32 - d - 2.0 * sc, 2.0 * sc);
+            let acc = crate::uikit::ACCENT;
+            cv.rrect(bx, by, d, 22.0 * sc, 11.0 * sc, acc, acc, 255, 1.0);
+            cv.mask(&m.a, m.w, m.h, (bx + (d - m.w as f32) / 2.0) as i32, (by + (22.0 * sc - m.h as f32) / 2.0) as i32, crate::gfx::pm(0xFF16171A, 255));
+        }
         unsafe {
             let inst = GetModuleHandleW(core::ptr::null());
             self.ghost = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -773,7 +882,7 @@ impl App {
             let is_t = Some(k) == t;
             let open = w.expanded() && ((w.cfg.mode == Mode::Panel && !w.rolled()) || w.target > 0.5);
             let dh = is_t && !open && Some(k) != src;
-            let ins = if is_t && open && in_rect(&w.panel, sp) {
+            let ins = if is_t && open && in_rect(&w.panel, sp) && !w.filtering() {
                 let l = w.layout(&self.g);
                 let rel = POINT { x: sp.x - w.win.left, y: sp.y - w.win.top };
                 w.item_at(&l, rel, true).map_or(-1, |v| v as i32)
@@ -820,48 +929,19 @@ impl App {
         if j >= self.wins[i].items.len() {
             return;
         }
+        let js = self.targets(i, j);
         match t {
             Some(k) if k == i => {
                 if ins >= 0 {
-                    let f = &mut self.wins[i];
-                    let it = f.items.remove(j);
-                    let mut at = ins as usize;
-                    if at > j {
-                        at -= 1;
-                    }
-                    f.items.insert(at.min(f.items.len()), it);
-                    f.sync_order();
-                    f.invalidate_content();
+                    self.reorder_items(i, &js, ins as usize);
+                    self.wins[i].place(&self.g);
+                    self.render(i);
+                    self.save();
                 }
             }
-            Some(k) => {
-                let path = self.wins[i].item_path(j);
-                let dir = self.wins[k].dir.clone();
-                if let Some(name) = store::move_between(&path, &dir) {
-                    self.wins[i].items.remove(j);
-                    self.wins[i].sync_order();
-                    self.wins[i].invalidate_content();
-                    let f = &mut self.wins[k];
-                    let at = if ins >= 0 { (ins as usize).min(f.items.len()) } else { f.items.len() };
-                    f.items.insert(at, name);
-                    f.sync_order();
-                    f.invalidate_content();
-                    f.place(&self.g);
-                    self.render(k);
-                }
-            }
-            None => {
-                let path = self.wins[i].item_path(j);
-                if store::export_to_desktop(&path) {
-                    self.wins[i].items.remove(j);
-                    self.wins[i].sync_order();
-                    self.wins[i].invalidate_content();
-                }
-            }
+            Some(k) => self.move_items(i, &js, k, (ins >= 0).then_some(ins as usize)),
+            None => self.export_items(i, &js),
         }
-        self.wins[i].place(&self.g);
-        self.render(i);
-        self.save();
     }
 
     // ------------------------------------------------------ OLE (Explorer)
