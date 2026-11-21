@@ -280,8 +280,91 @@ impl FolderWin {
     pub fn sync_order(&mut self) {
         self.cfg.order = self.items.iter().map(|i| from_w(i)).collect();
     }
+
+    // ------------------------------------------------ filter and selection
+    pub fn filtering(&self) -> bool {
+        !self.filter.is_empty()
+    }
+    /// How many shortcuts are shown (all of them, or the ones that match the filter).
+    pub fn shown(&self) -> usize {
+        if self.filtering() { self.view.len() } else { self.items.len() }
+    }
+    /// The shortcut shown in grid slot `s`.
+    pub fn at_slot(&self, s: usize) -> usize {
+        if self.filtering() { self.view[s] } else { s }
+    }
+    pub fn slot_of(&self, i: usize) -> Option<usize> {
+        if self.filtering() { self.view.iter().position(|&v| v == i) } else { (i < self.items.len()).then_some(i) }
+    }
+    /// Works out which shortcuts match the filter.
+    pub fn refilter(&mut self) {
+        self.filter_m = None;
+        if !self.filtering() {
+            self.view.clear();
+            return;
+        }
+        let q = from_w(&self.filter);
+        self.view = (0..self.items.len())
+            .filter(|&i| crate::uikit::matches(&from_w(store::label(&self.dir, &self.items[i])), &q))
+            .collect();
+    }
+    pub fn is_sel(&self, i: usize) -> bool {
+        self.items.get(i).is_some_and(|n| self.sel.iter().any(|s| weq_ic(s, n)))
+    }
+    /// Selected shortcuts in folder order.
+    pub fn selected(&self) -> Vec<usize> {
+        (0..self.items.len()).filter(|&i| self.is_sel(i)).collect()
+    }
+    pub fn select_only(&mut self, i: usize) {
+        self.sel.clear();
+        if let Some(n) = self.items.get(i) {
+            self.sel.push(n.clone());
+        }
+        self.anchor_i = i as i32;
+        self.cursor_i = i as i32;
+    }
+    pub fn toggle_sel(&mut self, i: usize) {
+        let Some(n) = self.items.get(i).cloned() else { return };
+        if self.is_sel(i) {
+            self.sel.retain(|s| !weq_ic(s, &n));
+        } else {
+            self.sel.push(n);
+        }
+        self.anchor_i = i as i32;
+        self.cursor_i = i as i32;
+    }
+    /// Selects every shown shortcut from the anchor to `i`.
+    pub fn select_range(&mut self, i: usize) {
+        let a = if self.anchor_i >= 0 { self.anchor_i as usize } else { i };
+        let (sa, si) = (self.slot_of(a).unwrap_or(0), self.slot_of(i).unwrap_or(0));
+        let (lo, hi) = (sa.min(si), sa.max(si));
+        self.sel = (lo..=hi.min(self.shown().saturating_sub(1))).map(|s| self.items[self.at_slot(s)].clone()).collect();
+        self.cursor_i = i as i32;
+    }
+    pub fn select_all(&mut self) {
+        self.sel = (0..self.shown()).map(|s| self.items[self.at_slot(s)].clone()).collect();
+    }
+    pub fn clear_sel(&mut self) -> bool {
+        let had = !self.sel.is_empty();
+        self.sel.clear();
+        had
+    }
+    /// Scrolls just enough to show shortcut `i`.
+    pub fn reveal(&mut self, g: &Global, i: usize) {
+        let l = self.layout(g);
+        let Some(s) = self.slot_of(i) else { return };
+        let row = (s as i32 / l.cols) as f32;
+        let vis = l.rows_vis as f32;
+        if row < self.scroll_target {
+            self.scroll_target = row;
+        } else if row + 1.0 > self.scroll_target + vis {
+            self.scroll_target = row + 1.0 - vis;
+        }
+    }
     /// Drops cached text/icons so they are rebuilt on next render.
     pub fn invalidate_content(&mut self) {
+        self.refilter();
+        self.sel.retain(|n| self.items.iter().any(|i| weq_ic(i, n)));
         self.keys.clear();
         self.labels.clear();
         self.title = None;
@@ -393,7 +476,7 @@ impl FolderWin {
                 (x, y, (gear - 6.0 * sc - x).max(40.0 * sc), h)
             }
             EditTarget::Item(i) => {
-                let (cx, cy) = self.cell(&l, i);
+                let (cx, cy) = self.cell(&l, self.slot_of(i).unwrap_or(i));
                 let lh = self.lh.max(1) as f32;
                 let y = cy as f32 + (CELL_TOP as f32 * sc) + l.icon as f32 + (CELL_GAP as f32 * sc) - 4.0 * sc;
                 (cx as f32 + 2.0 * sc, y, l.cell_w as f32 - 4.0 * sc, lh + 8.0 * sc)
@@ -425,7 +508,7 @@ impl FolderWin {
         let header = s(g.title_size + 24);
         let cell_w = s(g.cell_w).max(icon + s(16));
         let cell_h = s(CELL_TOP) + icon + s(CELL_GAP) + lh * lines + s(CELL_BOT);
-        let n = self.items.len() as i32;
+        let n = self.shown() as i32;
         let (cols, rows_vis, rows_total);
         // Panels keep their size, and so do folders without auto-fit. With it a
         // folder fits its shortcuts up to that size, except while a corner is dragged.
@@ -574,7 +657,7 @@ impl FolderWin {
         (x, y, w, h)
     }
 
-    /// Item cell rect, window-relative (before scroll clipping).
+    /// Top left of grid slot `i`, window-relative (before scroll clipping).
     fn cell(&self, l: &Lay, i: usize) -> (i32, i32) {
         let col = i as i32 % l.cols;
         let row = i as i32 / l.cols;
@@ -696,21 +779,21 @@ impl FolderWin {
         let x = pt.x + self.win.left - self.panel.left - l.pad;
         let y = pt.y + self.win.top - self.panel.top - l.body;
         if y < 0 || y >= l.rows_vis * l.cell_h || x < 0 && !insert {
-            return if insert { Some(if y < 0 { 0 } else { self.items.len() }) } else { None };
+            return if insert { Some(if y < 0 { 0 } else { self.shown() }) } else { None };
         }
         let fy = y as f32 / l.cell_h as f32 + self.scroll;
         let row = fy as i32;
         if insert {
             let col = ((x as f32 / l.cell_w as f32) + 0.5) as i32;
             let idx = (row * l.cols + col.clamp(0, l.cols)) as usize;
-            return Some(idx.min(self.items.len()));
+            return Some(idx.min(self.shown()));
         }
         let col = x / l.cell_w;
         if col >= l.cols {
             return None;
         }
         let i = (row * l.cols + col) as usize;
-        if i < self.items.len() { Some(i) } else { None }
+        if i < self.shown() { Some(self.at_slot(i)) } else { None }
     }
 
     /// Advances animation by dt ms. Returns true while still animating.
@@ -1011,7 +1094,22 @@ impl FolderWin {
                 _ => {} // none, spacing alone separates the header
             }
             let editing_title = matches!(self.edit, Some((EditTarget::Title, _)));
-            if let Some(m) = self.title.as_ref().filter(|_| !editing_title) {
+            if self.filtering() {
+                // what was typed, in place of the title
+                if self.filter_m.is_none() {
+                    let f = fonts.get(&g.font, (g.title_size as f32 * sc) as i32, FW_SEMIBOLD);
+                    self.filter_m = Some(text::render(&self.filter, f, l.pw - l.pad * 2 - l.hg - (60.0 * sc) as i32, 1, false));
+                }
+                let (gx, gy, gsz) = self.glyph_pos(&l, e);
+                let isz = (16.0 * sc) as i32;
+                let ic = crate::uikit::icon_mask_pub(crate::uikit::Ic::Search, isz);
+                let ix = (gx + gsz + 10.0 * sc) as i32;
+                cv.mask(&ic, isz, isz, ix, (gy + (gsz - isz as f32) / 2.0) as i32, pm(title_c, (ta * 220.0) as u32));
+                if let Some(m) = &self.filter_m {
+                    let tx = ix + isz + (6.0 * sc) as i32;
+                    cv.mask(&m.a, m.w, m.h, tx, (gy + (gsz - m.h as f32) / 2.0) as i32, pm(title_c, (ta * 255.0) as u32));
+                }
+            } else if let Some(m) = self.title.as_ref().filter(|_| !editing_title) {
                 // the title rides along to the right of the moving folder icon
                 let (gx, gy, gsz) = self.glyph_pos(&l, e);
                 let tx = (gx + gsz + 10.0 * sc) as i32;
@@ -1039,18 +1137,21 @@ impl FolderWin {
             let bot = (py0 + (l.body + l.rows_vis * l.cell_h) as f32) as i32;
             cv.set_clip((rx as i32).max(0), top.max(ry as i32), (rx + rw) as i32, bot.min((ry + rh) as i32));
             let opening = self.target > 0.5;
-            let n = self.items.len();
+            let n = self.shown();
             if n == 0 && ta > 0.0 {
                 let f = fonts.get(&g.font, (g.font_size as f32 * sc) as i32, FW_NORMAL);
-                let m = text::render(&to_w(crate::i18n::tr("folder.empty")), f, l.pw - l.pad * 2, 2, true);
+                let key = if self.filtering() { "folder.no_match" } else { "folder.empty" };
+                let m = text::render(&to_w(crate::i18n::tr(key)), f, l.pw - l.pad * 2, 2, true);
                 cv.mask(&m.a, m.w, m.h, (px0 + l.pad as f32) as i32, top + (l.cell_h - m.h) / 2, pm(g.text, (ta * 150.0) as u32));
             }
-            for i in 0..n {
-                let (cx, cy) = self.cell(&l, i);
+            let acc = self.cfg.color & 0x00FF_FFFF;
+            for slot in 0..n {
+                let i = self.at_slot(slot);
+                let (cx, cy) = self.cell(&l, slot);
                 if cy + l.cell_h < top || cy > bot {
                     continue;
                 }
-                let k = (i.min(14)) as f32 * 0.03;
+                let k = (slot.min(14)) as f32 * 0.03;
                 let ia = if self.cfg.mode == Mode::Panel {
                     1.0
                 } else if opening {
@@ -1065,7 +1166,13 @@ impl FolderWin {
                 let dy = (1.0 - ie) * 8.0 * sc;
                 let a = (ie * 256.0) as u32;
                 let hot = self.hover == i as i32 && matches!(self.drag, Drag::None | Drag::Pending(..));
-                let dragged = self.drag == Drag::Item(i);
+                let selected = self.is_sel(i);
+                let dragged = self.drag == Drag::Item(i) || (selected && matches!(self.drag, Drag::Item(_)));
+                if selected {
+                    let (x, y, w, h) = (cx as f32 + 3.0 * sc, cy as f32 + 3.0 * sc, l.cell_w as f32 - 6.0 * sc, l.cell_h as f32 - 6.0 * sc);
+                    cv.rrect(x, y, w, h, 10.0 * sc, acc | 0x4000_0000, acc | 0x4000_0000, (ie * 255.0) as u32, 1.0);
+                    cv.rrect_stroke(x, y, w, h, 10.0 * sc, 1.0 * sc, acc | 0x9000_0000, acc | 0x9000_0000, (ie * 255.0) as u32);
+                }
                 if hot || self.press == i as i32 {
                     let hc = if self.press == i as i32 { (g.hover & 0x00FF_FFFF) | (((g.hover >> 24) * 2).min(255) << 24) } else { g.hover };
                     cv.rrect(cx as f32 + 3.0 * sc, cy as f32 + 3.0 * sc, l.cell_w as f32 - 6.0 * sc, l.cell_h as f32 - 6.0 * sc, 10.0 * sc, hc, hc, (ie * 255.0) as u32, 1.0);
@@ -1088,7 +1195,7 @@ impl FolderWin {
                 }
             }
             // insertion marker while drag-reordering
-            if self.insert_at >= 0 && n > 0 {
+            if self.insert_at >= 0 && n > 0 && !self.filtering() {
                 let i = self.insert_at as usize;
                 let (cx, cy) = if i < n { self.cell(&l, i) } else {
                     let (x, y) = self.cell(&l, n - 1);
