@@ -28,6 +28,8 @@ pub const WM_CROW_PREFS: u32 = WM_USER + 0x45;
 pub const WM_CROW_QUIT: u32 = WM_USER + 0x46;
 /// Sent by `CrowDO.exe --check-update --now`. wParam is one of the update::* states.
 pub const WM_CROW_UPDATE: u32 = WM_USER + 0x47;
+/// Asks for a backup to be saved (wParam 1) or restored (wParam 2), after the settings window has drawn.
+pub const WM_CROW_BACKUP: u32 = WM_USER + 0x48;
 
 pub struct Fonts {
     v: Vec<(String, i32, i32, HFONT)>,
@@ -80,6 +82,13 @@ pub struct App {
     pub pc: String,
     pub popup: Option<Box<Popup>>,
     pub prefs: Option<Box<Popup>>,
+    /// The notice at the bottom of the screen, and what it can undo.
+    pub toast: Option<Box<Popup>>,
+    pub undo: Option<crate::undo::Undo>,
+    /// Desktop items already seen, so only new ones get sorted into folders.
+    pub desk_known: Option<Vec<WString>>,
+    /// The search shortcut is registered (false when another app has it).
+    pub hotkey_ok: bool,
     pub pending_drop: Option<PendingDrop>,
     /// Set right after the working set was trimmed, so the timer that did it
     /// doesn't schedule yet another trim.
@@ -115,7 +124,16 @@ unsafe extern "system" fn folder_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         WM_MOUSEACTIVATE => return if a.wins[i].edit.is_some() { MA_ACTIVATE } else { MA_NOACTIVATE },
         WM_KEYDOWN | WM_SYSKEYDOWN if a.wins[i].edit.is_some() => a.edit_key(i, w),
         WM_CHAR if a.wins[i].edit.is_some() => a.edit_char(i, w as u16),
-        WM_KILLFOCUS if a.wins[i].edit.is_some() => a.commit_edit(i, true),
+        WM_KILLFOCUS => {
+            if a.wins[i].edit.is_some() {
+                a.commit_edit(i, true);
+            }
+            a.drop_keys(i, w as HWND);
+        }
+        WM_KEYDOWN => a.folder_key(i, w),
+        WM_CHAR => a.folder_char(i, w as u16),
+        // Alt+F4 and friends must never close a folder window
+        WM_SYSKEYDOWN | WM_CLOSE => {}
         WM_MOUSEMOVE => a.on_move(i, lp_pt(l)),
         WM_MOUSELEAVE => a.on_leave(i),
         WM_LBUTTONDOWN => a.on_down(i, lp_pt(l)),
@@ -123,6 +141,20 @@ unsafe extern "system" fn folder_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         WM_LBUTTONDBLCLK => a.on_dbl(i, lp_pt(l)),
         WM_RBUTTONUP => a.on_right(i, lp_pt(l)),
         WM_MOUSEWHEEL => a.on_wheel(i, ((w >> 16) & 0xFFFF) as i16 as i32),
+        WM_POINTERDOWN if is_touch(w) => {
+            a.touch_down(i, lp_pt(l));
+            return DefWindowProcW(h, m, w, l);
+        }
+        WM_POINTERUPDATE if is_touch(w) && a.wins[i].pan.is_some() => {
+            if !a.touch_move(i, lp_pt(l)) {
+                return DefWindowProcW(h, m, w, l);
+            }
+        }
+        WM_POINTERUP if is_touch(w) && a.wins[i].pan.is_some() => {
+            if !a.touch_up(i) {
+                return DefWindowProcW(h, m, w, l);
+            }
+        }
         WM_TIMER => a.on_timer(i, w),
         WM_CAPTURECHANGED => a.on_capture_lost(i),
         WM_SETCURSOR => {
@@ -158,6 +190,23 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         }
         if m == WM_CROW_DROP {
             a.process_drop();
+            return 0;
+        }
+        if m == WM_CROW_BACKUP {
+            let owner = a.prefs.as_ref().map_or(0, |p| p.hwnd);
+            if w == 1 {
+                a.export_backup(owner);
+            } else {
+                a.import_backup(owner);
+            }
+            return 0;
+        }
+        if m == WM_HOTKEY && w == crate::search::HOTKEY_ID as usize {
+            a.open_search();
+            return 0;
+        }
+        if m == WM_TIMER && w == crate::sorting::T_DESK {
+            a.sort_desktop(false);
             return 0;
         }
         if m == WM_CROW_PREFS {
@@ -234,6 +283,10 @@ impl App {
             pc,
             popup: None,
             prefs: None,
+            toast: None,
+            undo: None,
+            desk_known: None,
+            hotkey_ok: true,
             pending_drop: None,
             trimmed: false,
         });
@@ -282,6 +335,9 @@ impl App {
             SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, fg_hook, 0, 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
             a.on_foreground(GetForegroundWindow());
+            a.hotkey_ok = a.set_hotkey();
+            a.desk_snapshot();
+            crate::undo::empty_trash();
             a.arm_idle();
             SetTimer(a.msg, T_WATCH, 20_000, 0);
             a
@@ -298,6 +354,7 @@ impl App {
         h == self.ghost
             || self.popup.as_ref().is_some_and(|p| p.hwnd == h)
             || self.prefs.as_ref().is_some_and(|p| p.hwnd == h)
+            || self.toast.as_ref().is_some_and(|p| p.hwnd == h)
             || self.wins.iter().any(|w| w.hwnd == h || (w.backdrop == h && h != 0))
     }
 
@@ -366,7 +423,10 @@ impl App {
     }
 
     pub fn on_foreground(&mut self, h: HWND) {
-        if self.is_ours(h) || self.g.on_top {
+        if !self.is_ours(h) {
+            self.unselect_all();
+        }
+        if self.is_ours(h) {
             return;
         }
         // At sign-in the desktop can have focus with apps on top of it. Only Win+D counts.
@@ -420,6 +480,7 @@ impl App {
         self.wins.iter().any(|w| w.animating())
             || self.popup.as_ref().is_some_and(|p| p.animating())
             || self.prefs.as_ref().is_some_and(|p| p.animating())
+            || self.toast.as_ref().is_some_and(|p| p.animating())
     }
 
     /// One animation frame for every animating folder.
@@ -432,8 +493,16 @@ impl App {
             if !self.wins[i].animating() {
                 continue;
             }
+            let sizing = self.wins[i].resizing_card();
             let still = self.wins[i].step(&self.g, dt);
             let f = &mut self.wins[i];
+            if sizing && !f.resizing_card() {
+                // the card reached its new size, so the window can shrink to it
+                if !matches!(f.drag, crate::folder::Drag::Resize(..)) {
+                    f.anchor = 0;
+                }
+                f.place(&self.g);
+            }
             let rolled_up = f.cfg.mode == Mode::Panel && f.cfg.collapsed && f.roll <= 0.0;
             if !still && rolled_up {
                 // the panel finished rolling up, shrink its window to the header
@@ -443,6 +512,11 @@ impl App {
                 // Fully collapsed, so shrink the window back to the icon and send it down to the desktop layer
                 f.scroll = 0.0;
                 f.scroll_target = 0.0;
+                f.sel.clear();
+                if f.filtering() {
+                    f.filter.clear();
+                    f.refilter();
+                }
                 f.place(&self.g);
                 self.render(i);
                 self.sink(self.wins[i].hwnd);
@@ -451,7 +525,7 @@ impl App {
             }
             any |= still;
         }
-        if self.popup.is_some() || self.prefs.is_some() {
+        if self.popup.is_some() || self.prefs.is_some() || self.toast.is_some() {
             any |= self.popup_step(dt);
         }
         self.was_animating = any;
@@ -503,17 +577,26 @@ impl App {
             }
             self.close_if_abandoned();
         }
-        let busy = self.any_animating() || self.drag_src.is_some() || self.popup.is_some() || self.prefs.is_some()
-            || self.wins.iter().any(|w| w.mouse_in || w.edit.is_some() || w.target > 0.0 && w.cfg.mode == Mode::Hover);
-        if busy {
+        // only something moving keeps the memory in use
+        if self.any_animating() || self.drag_src.is_some() {
             self.arm_idle();
             return;
         }
+        // Folders under the pointer, open or being renamed keep what they draw with,
+        // the rest lets it go. Either way the memory goes back to Windows below.
+        let in_use = |w: &FolderWin| w.mouse_in || w.edit.is_some() || w.target > 0.0 && w.cfg.mode == Mode::Hover;
+        let mut used = false;
         for w in self.wins.iter_mut() {
-            w.release();
+            if in_use(w) {
+                used = true;
+            } else {
+                w.release();
+            }
         }
-        self.ghost_cv = None;
-        self.fonts.clear();
+        if !used {
+            self.ghost_cv = None;
+            self.fonts.clear();
+        }
         unsafe {
             HeapCompact(GetProcessHeap(), 0);
             K32EmptyWorkingSet(GetCurrentProcess());
@@ -580,7 +663,11 @@ impl App {
             crate::i18n::set(&cfg.g.language);
         }
         let menu_changed = cfg.g.desktop_menu != self.g.desktop_menu;
+        let hotkey_changed = cfg.g.hotkey != self.g.hotkey;
         self.g = cfg.g;
+        if hotkey_changed {
+            self.hotkey_ok = self.set_hotkey();
+        }
         self.fonts.clear();
         // Close windows whose folder no longer exists
         let mut i = 0;
@@ -616,6 +703,10 @@ impl App {
             store::set_desktop_menu(self.g.desktop_menu);
         }
         self.relayout_all();
+        // patterns may have arrived with the file, so start watching the desktop
+        if self.desk_known.is_none() {
+            self.desk_snapshot();
+        }
     }
 
     /// Reads the folder directories again to pick up shortcuts added or removed by sync.
