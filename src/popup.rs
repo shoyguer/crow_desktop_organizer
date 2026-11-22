@@ -65,19 +65,33 @@ pub struct PrefsState {
     pub hex: Edit,
     pub focus: u8,
     pub preview: Option<(u32, f32)>,
+    pub lang: Dropdown,
+}
+
+/// The notice at the bottom of the screen.
+pub struct ToastState {
+    pub text: alloc::string::String,
+    pub undo: bool,
 }
 
 pub enum Kind {
     Menu(MenuSpec),
     Settings(SettingsState),
     Prefs(PrefsState),
+    Toast(ToastState),
+    Search(crate::search::SearchState),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Slot {
     Pop,
     Prefs,
+    Toast,
 }
+
+/// The notice goes away on its own after this long.
+const T_TOAST: usize = 21;
+const TOAST_MS: u32 = 7000;
 
 pub struct Popup {
     pub hwnd: HWND,
@@ -178,14 +192,15 @@ impl Popup {
         match &self.kind {
             Kind::Menu(m) => m.folder,
             Kind::Settings(s) => s.folder,
-            Kind::Prefs(_) => 0,
+            Kind::Prefs(_) | Kind::Toast(_) | Kind::Search(_) => 0,
         }
     }
     fn focus(&self) -> u8 {
         match &self.kind {
             Kind::Settings(s) => s.focus,
             Kind::Prefs(s) => s.focus,
-            Kind::Menu(_) => 0,
+            Kind::Search(_) => 1,
+            Kind::Menu(_) | Kind::Toast(_) => 0,
         }
     }
     pub fn animating(&self) -> bool {
@@ -195,6 +210,7 @@ impl Popup {
     fn content_top(&self) -> f32 {
         match self.kind {
             Kind::Prefs(_) => PREFS_BAR * self.sc,
+            Kind::Search(_) => crate::search::TOP * self.sc,
             _ => 6.0 * self.sc,
         }
     }
@@ -205,6 +221,7 @@ impl App {
         match s {
             Slot::Pop => &mut self.popup,
             Slot::Prefs => &mut self.prefs,
+            Slot::Toast => &mut self.toast,
         }
     }
     fn slot_of(&self, h: HWND) -> Option<Slot> {
@@ -212,6 +229,8 @@ impl App {
             Some(Slot::Pop)
         } else if self.prefs.as_ref().is_some_and(|p| p.hwnd == h) {
             Some(Slot::Prefs)
+        } else if self.toast.as_ref().is_some_and(|p| p.hwnd == h) {
+            Some(Slot::Toast)
         } else {
             None
         }
@@ -361,21 +380,32 @@ impl App {
         p.scroll = p.scroll.min(max_scroll);
     }
 
+    pub fn open_slot(&mut self, s: Slot, p: Box<Popup>) {
+        self.show(s, p);
+    }
+
     fn show(&mut self, s: Slot, mut p: Box<Popup>) {
         unsafe {
             let m = (MARGIN * p.sc) as i32;
             let (ex, title) = match s {
                 Slot::Pop => (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("Crow DO").as_ptr()),
                 Slot::Prefs => (WS_EX_LAYERED | WS_EX_APPWINDOW, wz(&to_w(tr("prefs.title"))).leak().as_ptr()),
+                Slot::Toast => (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("Crow DO").as_ptr()),
             };
             p.hwnd = CreateWindowExW(ex, w!("CrowPopup").as_ptr(), title,
                 WS_POPUP, p.x - m, p.y - m, p.w + 2 * m, p.h + 2 * m, 0, 0, GetModuleHandleW(core::ptr::null()), core::ptr::null());
             let hwnd = p.hwnd;
             *self.slot(s) = Some(p);
             self.pass(s, true);
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            SetFocus(hwnd);
+            if s == Slot::Toast {
+                // a notice never takes the focus away
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetTimer(hwnd, T_TOAST, TOAST_MS, 0);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+            }
         }
         self.was_animating = false;
     }
@@ -412,7 +442,7 @@ impl App {
     /// Advances popup animations. Returns true while something still moves.
     pub fn popup_step(&mut self, dt: f32) -> bool {
         let mut busy = false;
-        for s in [Slot::Pop, Slot::Prefs] {
+        for s in [Slot::Pop, Slot::Prefs, Slot::Toast] {
             let Some(p) = self.slot(s).as_mut() else { continue };
             let speed = if p.closing { 90.0 } else { 140.0 };
             if p.closing {
@@ -451,7 +481,11 @@ impl App {
         let Some(cv) = p.cv.as_ref() else { return };
         let e = if p.closing { p.t } else { ease_out_cubic(p.t) };
         let m = (MARGIN * p.sc) as i32;
-        let dy = if s == Slot::Pop { ((1.0 - e) * -6.0 * p.sc) as i32 } else { ((1.0 - e) * 10.0 * p.sc) as i32 };
+        let dy = match s {
+            Slot::Pop => ((1.0 - e) * -6.0 * p.sc) as i32,
+            Slot::Prefs => ((1.0 - e) * 10.0 * p.sc) as i32,
+            Slot::Toast => ((1.0 - e) * 16.0 * p.sc) as i32,
+        };
         unsafe {
             let pos = POINT { x: p.x - m, y: p.y - m + dy };
             let size = SIZE { cx: cv.w, cy: cv.h };
@@ -536,6 +570,50 @@ impl App {
                 Kind::Prefs(st) => {
                     close_req = crate::prefs::build(self, st, &mut ui, m, pw, ph, *scroll, content_h);
                 }
+                Kind::Toast(st) => {
+                    undo_req = toast_ui(&mut ui, st, m, pw, ph);
+                }
+                Kind::Search(st) => {
+                    close_req = crate::search::build(st, &mut ui, m, pw, ph, scroll);
+                    *content_h = st.hits.len() as f32 * 42.0 * sc;
+                }
+            }
+            // the tooltip of whatever the pointer rests on, over everything else
+            match ui.tip {
+                Some((t, at, pic, over)) => {
+                    let key = t.as_ptr() as usize;
+                    if *tip != key {
+                        *tip = key;
+                        *tip_t = now_ms();
+                    }
+                    if ui.inp.pressed {
+                        // it stays while the press is held
+                        *tip_keep = key;
+                    }
+                    if ui.dragging && now_ms() - *tip_t < TIP_MS + 200.0 {
+                        // dragging shows it at once, to compare before and after
+                        *tip_t = now_ms() - TIP_MS - 200.0;
+                    }
+                    let a = ((now_ms() - *tip_t - TIP_MS) / 160.0) as f32;
+                    if a > 0.0 && draw {
+                        // the picture is drawn once and kept until something it shows changes
+                        if pic != 0 {
+                            let own = self.by_id(fid);
+                            let base = own.or(if self.wins.is_empty() { None } else { Some(0) });
+                            let color = base.map_or(ACCENT, |k| self.wins[k].cfg.color);
+                            let hs = own.map_or(self.g.header, |k| self.wins[k].cfg.header.unwrap_or(self.g.header));
+                            let look = crate::preview::Look::new(self, color, hs, over);
+                            let pk = look.key(sc);
+                            if !matches!(tip_pic, Some((k, ..)) if *k == pk) {
+                                let (px, w, h) = crate::preview::render(self, &look, sc, own);
+                                *tip_pic = Some((pk, px, w, h));
+                            }
+                        }
+                        let img = if pic != 0 { tip_pic.as_ref().map(|(_, px, w, h)| (&px[..], *w, *h)) } else { None };
+                        ui.draw_tip(t, a, [m, m, m + pw, m + ph], at, img);
+                    }
+                }
+                None => *tip = 0,
             }
             *cursor = ui.cursor;
         }
@@ -550,6 +628,16 @@ impl App {
         p.inp.dbl = false;
         if draw {
             p.cv = cvo;
+        }
+        // the search fits its results
+        if let Kind::Search(st) = &p.kind {
+            if st.want_h > 0 && st.want_h != p.h {
+                p.h = st.want_h;
+                if draw {
+                    *self.slot(s) = Some(p);
+                    return self.pass(s, true);
+                }
+            }
         }
         // the popover may have changed size (color picker)
         if let Kind::Settings(_) = &p.kind {
@@ -569,6 +657,9 @@ impl App {
         }
         if draw {
             self.present(s);
+        }
+        if undo_req {
+            self.undo_last();
         }
     }
 
@@ -610,10 +701,56 @@ impl App {
                 if let Kind::Menu(st) = &mut p.kind {
                     st.key = usize::MAX;
                 }
+                if s == Slot::Toast {
+                    // the notice waits while the pointer is on it
+                    unsafe { KillTimer(h, T_TOAST) };
+                }
+                self.pass(s, true);
+            }
+            // Touch screens: a finger dragging up or down scrolls instead of pressing things.
+            WM_POINTERDOWN if is_touch(w) => {
+                let q = lp_pt(l);
+                let (cx, cy) = ((q.x - p.x + sc_m) as f32, (q.y - p.y + sc_m) as f32);
+                p.pan = Some(match &p.kind {
+                    Kind::Prefs(st) if st.lang.contains(cx, cy) => Pan::new(q.x, q.y, st.lang.scroll, 1),
+                    _ => Pan::new(q.x, q.y, p.scroll, 0),
+                });
+                return None;
+            }
+            WM_POINTERUPDATE if is_touch(w) => {
+                let q = lp_pt(l);
+                let slop = (10.0 * p.sc) as i32;
+                let Some(pan) = p.pan.as_mut() else { return None };
+                let Some(dy) = pan.update(q.x, q.y, slop) else {
+                    return if pan.pending() { Some(0) } else { None };
+                };
+                let to = pan.s0 - dy;
+                if pan.tag == 1 {
+                    if let Kind::Prefs(st) = &mut p.kind {
+                        st.lang.scroll = clamp(to, 0.0, st.lang.max_scroll);
+                    }
+                } else if !matches!(p.kind, Kind::Menu(_)) {
+                    let view = p.h as f32 - p.content_top() - 6.0 * p.sc;
+                    p.scroll = clamp(to, 0.0, (p.content_h - view).max(0.0));
+                }
+                // whatever the finger pressed first doesn't get clicked
+                p.active = 0;
+                self.pass(s, true);
+            }
+            WM_POINTERUP if is_touch(w) => {
+                if !p.pan.take().is_some_and(|x| x.on) {
+                    return None;
+                }
+                p.inp.down = false;
+                p.active = 0;
+                unsafe { ReleaseCapture() };
                 self.pass(s, true);
             }
             WM_MOUSELEAVE => {
                 p.inp.inside = false;
+                if s == Slot::Toast && !p.closing {
+                    unsafe { SetTimer(h, T_TOAST, TOAST_MS / 2, 0) };
+                }
                 self.pass(s, true);
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -677,7 +814,23 @@ impl App {
                         2 => st.hex.on_char(w as u16),
                         _ => Key::None,
                     },
-                    Kind::Prefs(st) => if st.focus == 2 { st.hex.on_char(w as u16) } else { Key::None },
+                    Kind::Search(st) => {
+                        if matches!(st.query.on_char(w as u16), Key::Changed) {
+                            st.searched();
+                            p.scroll = 0.0;
+                        }
+                        Key::None
+                    }
+                    Kind::Prefs(st) => match st.focus {
+                        2 => st.hex.on_char(w as u16),
+                        3 if st.lang.open => {
+                            if matches!(st.lang.search.on_char(w as u16), Key::Changed) {
+                                st.lang.searched();
+                            }
+                            Key::None
+                        }
+                        _ => Key::None,
+                    },
                     _ => Key::None,
                 };
                 if matches!(r, Key::Changed) {
@@ -688,7 +841,11 @@ impl App {
             WM_CLOSE => {
                 self.close(s, true);
             }
-            WM_MOUSEACTIVATE => return Some(MA_ACTIVATE),
+            WM_MOUSEACTIVATE => return Some(if s == Slot::Toast { MA_NOACTIVATE } else { MA_ACTIVATE }),
+            WM_TIMER if s == Slot::Toast => {
+                unsafe { KillTimer(h, w) };
+                self.close(s, true);
+            }
             _ => return None,
         }
         Some(0)
@@ -767,6 +924,31 @@ impl App {
                 }
                 self.pass(s, true);
             }
+            Kind::Toast(_) => {}
+            Kind::Search(st) => {
+                match vk {
+                    VK_ESCAPE => {
+                        self.close(s, true);
+                        return;
+                    }
+                    VK_DOWN => {
+                        st.key = (st.key + 1).min(st.hits.len().saturating_sub(1));
+                        st.follow = true;
+                    }
+                    VK_UP => {
+                        st.key = st.key.saturating_sub(1);
+                        st.follow = true;
+                    }
+                    VK_RETURN => st.enter = true,
+                    _ => {
+                        if matches!(st.query.on_key(vk, hwnd), Key::Changed) {
+                            st.searched();
+                            p.scroll = 0.0;
+                        }
+                    }
+                }
+                self.pass(s, true);
+            }
             Kind::Prefs(st) => {
                 if st.focus == 2 {
                     match st.hex.on_key(vk, hwnd) {
@@ -808,6 +990,19 @@ fn scrollbar(ui: &mut Ui, content_h: f32, scroll: f32, top: f32, bottom: f32, x:
 
 pub fn draw_scrollbar(ui: &mut Ui, content_h: f32, scroll: f32, top: f32, bottom: f32, x: f32) {
     scrollbar(ui, content_h, scroll, top, bottom, x);
+}
+
+/// The notice: a line of text and, when something can be undone, the button.
+fn toast_ui(ui: &mut Ui, st: &ToastState, m: f32, pw: f32, ph: f32) -> bool {
+    let sc = ui.sc;
+    let tc = ui.th.text;
+    ui.text_mid(&st.text, m + 20.0 * sc, m, ph, 13.0, FW_NORMAL, tc, false);
+    if !st.undo {
+        return false;
+    }
+    let bw = 88.0 * sc;
+    ui.y = m + (ph - 34.0 * sc) / 2.0;
+    ui.button(9000, tr("toast.undo"), None, 1, m + pw - bw - 9.0 * sc, bw)
 }
 
 fn menu_ui(ui: &mut Ui, spec: &mut MenuSpec) -> Option<Act> {
