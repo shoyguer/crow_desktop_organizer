@@ -91,30 +91,9 @@ impl App {
         self.save();
     }
 
-    /// Deletes a folder or panel and puts its shortcuts back on the desktop.
-    pub fn delete_folder(&mut self, i: usize) {
-        self.close_popup(false);
-        let n = self.wins[i].items.len();
-        let mut all_moved = true;
-        for j in 0..n {
-            let p = self.wins[i].item_path(j);
-            all_moved &= store::export_to_desktop(&p);
-        }
-        if !all_moved {
-            // Some file couldn't be moved, maybe because it's open. Keep the
-            // folder with what's left instead of losing it.
-            self.wins[i].rescan();
-            self.refresh(i);
-            self.save();
-            return;
-        }
-        let dir = self.wins[i].dir.clone();
-        self.remove_folder(i);
-        unsafe {
-            DeleteFileW(wz(&store::IconCache::path(&dir)).as_ptr());
-            RemoveDirectoryW(wz(&dir).as_ptr());
-        }
-        self.save();
+    /// The color folder `id` gets by default: the one picked for new folders, or one of the presets.
+    pub fn default_color(&self, id: u32) -> u32 {
+        if self.g.def_color != 0 { self.g.def_color } else { PRESETS[(id as usize) % PRESETS.len()] }
     }
 
     /// Creates a folder where the mouse is and starts editing its name.
@@ -123,13 +102,16 @@ impl App {
         let id = self.next_id();
         let mut f = Folder::new(id, if panel { crate::i18n::tr("panel.new") } else { crate::i18n::tr("folder.new") }, self.snap(c.x - 46), self.snap(c.y - 20));
         // the defaults chosen in the settings window
-        f.color = if self.g.def_color != 0 { self.g.def_color } else { PRESETS[(id as usize) % PRESETS.len()] };
+        f.color = self.default_color(id);
         f.size = self.g.def_size;
         f.columns = self.g.def_columns;
+        f.rows = self.g.def_rows;
+        f.autofit = self.g.def_autofit;
+        f.label = self.g.def_label;
+        f.locked = self.g.def_locked;
         if panel {
             f.mode = Mode::Panel;
-            f.columns = self.g.def_columns.min(6);
-            f.rows = 2;
+            f.rows = self.g.def_panel_rows;
         }
         let k = self.add_folder(f);
         self.save();
@@ -171,8 +153,8 @@ impl App {
         let item = item.filter(|&j| j < self.wins[i].items.len());
         match (a, item) {
             (Act::Open, Some(j)) => {
-                store::launch(&self.wins[i].item_path(j));
-                self.collapse(i);
+                let t = self.targets(i, j);
+                self.open_items(i, &t);
             }
             (Act::Reveal, Some(j)) => store::reveal(&self.wins[i].item_path(j)),
             (Act::RenameItem, Some(j)) => self.start_edit(i, EditTarget::Item(j), None),
@@ -194,15 +176,13 @@ impl App {
                 self.save();
             }
             (Act::Export, Some(j)) => {
-                if store::export_to_desktop(&self.wins[i].item_path(j)) {
-                    let f = &mut self.wins[i];
-                    f.items.remove(j);
-                    f.sync_order();
-                    self.refresh(i);
-                    self.save();
-                }
+                let t = self.targets(i, j);
+                self.export_items(i, &t);
             }
-            (Act::Delete, Some(j)) => self.delete_item(i, j),
+            (Act::Delete, Some(j)) => {
+                let t = self.targets(i, j);
+                self.delete_items(i, &t);
+            }
             (Act::Settings, _) => self.open_settings(i),
             (Act::DeleteFolder, _) => self.delete_folder(i),
             (Act::Collapse, _) => self.toggle_collapse(i),
@@ -211,20 +191,6 @@ impl App {
             (Act::NewFolder, _) => self.new_folder_at_cursor(false),
             (Act::NewPanel, _) => self.new_folder_at_cursor(true),
             _ => {}
-        }
-    }
-
-    /// Sends a shortcut to the Recycle Bin, so it can still be restored.
-    pub fn delete_item(&mut self, i: usize, j: usize) {
-        if j >= self.wins[i].items.len() {
-            return;
-        }
-        if store::recycle(&self.wins[i].item_path(j)) {
-            let f = &mut self.wins[i];
-            f.items.remove(j);
-            f.sync_order();
-            self.refresh(i);
-            self.save();
         }
     }
 
@@ -385,8 +351,18 @@ impl App {
         let fid = s.folder;
         let name = from_w(&s.name.text);
         let hex_text = from_w(&s.hex.text);
+        let rules = from_w(&s.rules.text);
         let pick = s.picker.map(|p| p.0);
         let Some(i) = self.by_id(fid) else { return };
+        if self.wins[i].cfg.rules != rules {
+            let had = self.any_rules();
+            self.wins[i].cfg.rules = rules;
+            // what's already on the desktop stays, only new items get sorted
+            if !had {
+                self.desk_known = None;
+                self.desk_snapshot();
+            }
+        }
         let name = name.trim();
         if !name.is_empty() && self.wins[i].cfg.name != name {
             self.wins[i].cfg.name = name.into();
