@@ -446,6 +446,15 @@ unsafe fn frame(d: &mut Dlg, draw: bool) {
             cursor: IDC_ARROW,
             view: (m, m + ph),
             released_id: 0,
+            block: [0.0; 4],
+            tip: None,
+            tip_keep: 0,
+            hot_item: -1,
+            reset_on: false,
+            reset_hit: false,
+            tip_fixed: false,
+            dragging: false,
+            tip_slack: 0.0,
         };
         let cs = 32.0 * sc;
         if ui.icon_button(1, Ic::Close, m + pw - cs - 8.0 * sc, m + 6.0 * sc, cs) {
