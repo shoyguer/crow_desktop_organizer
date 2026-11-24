@@ -93,8 +93,21 @@ pub extern "system" fn entry() -> ! {
         // wake up when crow.ini or any folder changes on disk (hot reload, OneDrive sync)
         let root = util::wz(&store::root());
         let watch = FindFirstChangeNotificationW(root.as_ptr(), 1, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | 0x2 /*DIR_NAME*/);
-        let handles = [watch];
-        let nh = if watch == INVALID_HANDLE_VALUE { 0 } else { 1 };
+        // and when something lands on the desktop, for the folders that sort it in
+        let mut handles: [HANDLE; 3] = [0; 3];
+        let mut nh = 0usize;
+        let mut root_at = usize::MAX;
+        for (k, dir) in [root.clone(), util::wz(&store::desktop_dir()), util::wz(&store::public_desktop())].iter().enumerate() {
+            let h = if k == 0 { watch } else if dir.len() > 1 { FindFirstChangeNotificationW(dir.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME | 0x2) } else { INVALID_HANDLE_VALUE };
+            if h != INVALID_HANDLE_VALUE && h != 0 {
+                if k == 0 {
+                    root_at = nh;
+                }
+                handles[nh] = h;
+                nh += 1;
+            }
+        }
+        let nh = nh as u32;
 
         let mut msg: MSG = core::mem::zeroed();
         loop {
@@ -116,9 +129,14 @@ pub extern "system" fn entry() -> ! {
             a.was_animating = false;
             // When idle, wait without using CPU until input, a timer or a file change arrives
             let r = MsgWaitForMultipleObjectsEx(nh, handles.as_ptr(), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if nh == 1 && r == WAIT_OBJECT_0 {
-                FindNextChangeNotification(watch);
-                a.reload();
+            let k = r.wrapping_sub(WAIT_OBJECT_0) as usize;
+            if k < nh as usize {
+                FindNextChangeNotification(handles[k]);
+                if k == root_at {
+                    a.reload();
+                } else {
+                    a.desktop_changed();
+                }
             }
             while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
@@ -155,6 +173,8 @@ unsafe fn harden() {
 fn quit() -> ! {
     let a = app::app();
     a.save();
+    // deleted shortcuts that can no longer be undone go to the Recycle Bin
+    undo::empty_trash();
     unsafe {
         for w in &a.wins {
             RevokeDragDrop(w.hwnd);
