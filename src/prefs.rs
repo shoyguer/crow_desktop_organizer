@@ -10,13 +10,14 @@ use crate::settings::PRESETS;
 use crate::uikit::*;
 use crate::util::*;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 const BACKGROUNDS: [u32; 8] = [
     0xFF1D1E23, 0xFF131417, 0xFF26282F, 0xFF1A2130, 0xFF261E2B, 0xFF1C2822, 0xFF2A2420, 0xFF000000,
 ];
 
 /// Draws the whole window. Returns true when the user asked to close it.
-pub fn build(app: &mut App, st: &mut PrefsState, ui: &mut Ui, m: f32, pw: f32, ph: f32, scroll: f32, content_h: &mut f32) -> bool {
+pub fn build(app: &mut App, st: &mut PrefsState, ui: &mut Ui, m: f32, pw: f32, ph: f32, scroll: &mut f32, content_h: &mut f32) -> bool {
     let sc = ui.sc;
     let bar = PREFS_BAR * sc;
     let side = PREFS_SIDE * sc;
@@ -53,6 +54,9 @@ pub fn build(app: &mut App, st: &mut PrefsState, ui: &mut Ui, m: f32, pw: f32, p
             st.page = k;
             st.picker = None;
             st.focus = 0;
+            st.lang.set_open(false);
+            // every page opens from its top
+            *scroll = 0.0;
         }
     }
 
@@ -60,19 +64,32 @@ pub fn build(app: &mut App, st: &mut PrefsState, ui: &mut Ui, m: f32, pw: f32, p
     let top = m + bar;
     let bottom = m + ph - 8.0 * sc;
     ui.view = (top, bottom);
+    // An open dropdown covers what's under it, and a click elsewhere only closes it.
+    let langs = if st.page == 0 { languages() } else { Vec::new() };
+    if st.lang.open {
+        st.focus = 3;
+        let (mx, my) = (ui.inp.mx, ui.inp.my);
+        if ui.inp.pressed && !st.lang.contains(mx, my) && !st.lang.on_trigger(mx, my) {
+            st.lang.set_open(false);
+            st.focus = 0;
+            ui.block = [-1e9, -1e9, 1e9, 1e9];
+        } else {
+            ui.block = st.lang.panel;
+        }
+    }
     if let Some(cv) = ui.cv.as_deref_mut() {
         cv.set_clip((m + side + 1.0) as i32, top as i32, (m + pw) as i32, bottom as i32);
     }
     ui.x = m + side + 24.0 * sc;
     ui.w = pw - side - 48.0 * sc;
-    ui.y = top + 18.0 * sc - scroll;
+    ui.y = top + 18.0 * sc - *scroll;
     let start = ui.y;
     let title = pages[st.page].1;
     let (x, y) = (ui.x, ui.y);
     ui.text(title, x, y, 19.0, FW_SEMIBOLD, tc, false);
     ui.y += 30.0 * sc;
     match st.page {
-        0 => general(app, ui),
+        0 => general(app, st, ui, &langs),
         1 => appearance(app, st, ui),
         2 => animation(app, ui),
         3 => defaults(app, st, ui),
@@ -81,31 +98,52 @@ pub fn build(app: &mut App, st: &mut PrefsState, ui: &mut Ui, m: f32, pw: f32, p
     if ui.released_id != 0 || ui.inp.released {
         app.save();
     }
-    *content_h = ui.y - start + 16.0 * sc;
-    draw_scrollbar(ui, *content_h, scroll, top, bottom, m + pw - 7.0 * sc);
+    ui.block = [0.0; 4];
+    if st.page == 0 {
+        lang_list(app, st, ui, &langs);
+    }
+    // room below the last option, so nothing sits on the bottom edge
+    *content_h = ui.y - start + 36.0 * sc;
+    *scroll = scroll.min((*content_h - (bottom - top)).max(0.0));
+    draw_scrollbar(ui, *content_h, *scroll, top, bottom, m + pw - 7.0 * sc);
     if let Some(cv) = ui.cv.as_deref_mut() {
         cv.reset_clip();
     }
     close
 }
 
-fn general(app: &mut App, ui: &mut Ui) {
-    ui.section(tr("prefs.language"));
-    let cur = app.g.language.clone();
-    let auto = cur.eq_ignore_ascii_case("auto") || cur.is_empty();
-    let mut pick: Option<String> = None;
-    if ui.choice(1200, tr("prefs.language_auto"), auto) && !auto {
-        pick = Some("auto".into());
+/// "Same as Windows" and then every language, as (code, name).
+fn languages() -> Vec<(String, String)> {
+    let mut v = alloc::vec![(String::from("auto"), String::from(tr("prefs.language_auto")))];
+    v.extend(i18n::available());
+    v
+}
+
+fn current_language(app: &App, langs: &[(String, String)]) -> usize {
+    let cur = &app.g.language;
+    langs.iter().position(|l| l.0.eq_ignore_ascii_case(cur)).unwrap_or(0)
+}
+
+fn general(app: &mut App, st: &mut PrefsState, ui: &mut Ui, langs: &[(String, String)]) {
+    let d = crate::config::Global::default();
+    let sel = current_language(app, langs);
+    if ui.section_reset(tr("prefs.language"), sel != 0) {
+        st.lang.set_open(false);
+        app.set_language("auto");
     }
-    for (k, (code, name)) in i18n::available().iter().enumerate() {
-        let sel = !auto && cur.eq_ignore_ascii_case(code);
-        if ui.choice(1210 + k as u32, name, sel) && !sel {
-            pick = Some(code.clone());
+    let full = ui.w;
+    ui.w = full.min(ui.s(340.0));
+    ui.tip_rect(ui.x, ui.y, ui.w, ui.s(34.0), tr("tip.language"));
+    if ui.select_box(1200, &langs[sel].1, &mut st.lang) {
+        let open = !st.lang.open;
+        st.lang.set_open(open);
+        st.focus = if open { 3 } else { 0 };
+        if open {
+            // start with the current language in view
+            st.lang.scroll = (sel as f32 - 2.0).max(0.0) * ui.s(32.0);
         }
     }
-    if let Some(code) = pick {
-        app.set_language(&code);
-    }
+    ui.w = full;
 
     ui.section(tr("prefs.system"));
     let mut auto_start = app.g.autostart;
