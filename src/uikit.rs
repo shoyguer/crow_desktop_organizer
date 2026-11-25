@@ -511,6 +511,7 @@ impl<'a> Ui<'a> {
     }
 
     pub fn segmented(&mut self, id: u32, opts: &[&str], sel: &mut usize) -> bool {
+        self.hot_item = -1;
         let h = self.s(32.0);
         let (x, y, w) = (self.x, self.y, self.w);
         let pad = self.s(3.0);
@@ -526,6 +527,9 @@ impl<'a> Ui<'a> {
                 changed = true;
             }
             let on = *sel == k;
+            if hot {
+                self.hot_item = k as i32;
+            }
             let ha = self.anim.get(id + k as u32, if hot && !on { 1.0 } else { 0.0 });
             if on {
                 self.fill(sx, y + pad, sw, h - pad * 2.0, self.s(7.0), self.th.accent, 1.0);
@@ -579,9 +583,12 @@ impl<'a> Ui<'a> {
         self.text(&vs, x + w, y, 12.5, FW_NORMAL, m, true);
         let ty = y + self.s(22.0);
         let th = self.s(22.0);
-        let (hot, _) = self.interact(id, x - self.s(4.0), ty, w + self.s(8.0), th);
+        // the knob hangs past both ends of the track, so its whole width can be grabbed
+        let reach = self.s(12.0);
+        let (hot, _) = self.interact(id, x - reach, ty, w + reach * 2.0, th);
         let mut out = None;
         if *self.active == id && self.inp.down {
+            self.dragging = true;
             let f = clamp((self.inp.mx - x) / w, 0.0, 1.0);
             let mut v = min + f * (max - min);
             if step > 0.0 {
@@ -614,6 +621,7 @@ impl<'a> Ui<'a> {
 
     /// Row of color circles. Returns Some(color) for a preset, Some(0) for "custom".
     pub fn swatches(&mut self, id: u32, colors: &[u32], sel: u32, custom: bool) -> Option<u32> {
+        self.hot_item = -1;
         let d = self.s(22.0);
         let total = colors.len() + custom as usize;
         // spread the circles over the full width, wrapping only when they don't fit
@@ -626,6 +634,9 @@ impl<'a> Ui<'a> {
             let x = self.x + col as f32 * (d + gap);
             let y = self.y + row as f32 * (d + gap);
             let (hot, clicked) = self.interact(id + k as u32, x, y, d, d);
+            if hot {
+                self.hot_item = k as i32;
+            }
             let ha = self.anim.get(id + k as u32, if hot { 1.0 } else { 0.0 });
             let grow = self.s(2.0) * ha;
             let is_custom = k == colors.len();
@@ -682,6 +693,7 @@ impl<'a> Ui<'a> {
         let mut changed = false;
         let (_hot, _) = self.interact(id, x, y, w, bh);
         if *self.active == id && self.inp.down {
+            self.dragging = true;
             *s = clamp((self.inp.mx - x) / w, 0.0, 1.0);
             *v = 1.0 - clamp((self.inp.my - y) / bh, 0.0, 1.0);
             changed = true;
@@ -690,6 +702,7 @@ impl<'a> Ui<'a> {
         let hh = self.s(14.0);
         let (_hhot, _) = self.interact(id + 1, x, hy - self.s(4.0), w, hh + self.s(8.0));
         if *self.active == id + 1 && self.inp.down {
+            self.dragging = true;
             *h = clamp((self.inp.mx - x) / w, 0.0, 0.9999);
             changed = true;
         }
@@ -911,6 +924,85 @@ impl<'a> Ui<'a> {
             self.cursor = IDC_HAND;
         }
         clicked
+    }
+
+    /// Gives the area (x, y, w, h) a tooltip, shown after the pointer rests on it.
+    pub fn tip_rect(&mut self, x: f32, y: f32, w: f32, h: f32, text: &'static str) {
+        self.tip_pic(x, y, w, h, text, 0);
+    }
+
+    /// Same, with picture `pic` drawn above the text (see preview.rs).
+    pub fn tip_pic(&mut self, x: f32, y: f32, w: f32, h: f32, text: &'static str, pic: u8) {
+        self.tip_over(x, y, w, h, text, pic, (0, 0));
+    }
+
+    /// Same, with the picture showing `over` instead of the current setting.
+    pub fn tip_over(&mut self, x: f32, y: f32, w: f32, h: f32, text: &'static str, pic: u8, over: (u8, i64)) {
+        let i = self.inp;
+        let b = self.block;
+        let covered = i.mx >= b[0] && i.mx < b[2] && i.my >= b[1] && i.my < b[3];
+        let visible = i.my >= self.view.0 && i.my < self.view.1;
+        // while a press that started here is held, it stays wherever the pointer goes
+        let held = i.down && !i.pressed && self.tip_keep == text.as_ptr() as usize;
+        let e = self.tip_slack;
+        let here = i.inside && (!i.down || i.pressed) && visible && !covered && i.mx >= x - e && i.mx < x + w + e && i.my >= y && i.my < y + h;
+        if (held || here) && !self.tip_fixed {
+            self.tip = Some((text, [x, y, x + w, y + h], pic, over));
+        }
+    }
+
+    pub fn tip_since_over(&mut self, y0: f32, text: &'static str, pic: u8, over: (u8, i64)) {
+        let (x, w, y) = (self.x, self.w, self.y);
+        // a little wider than the row, so a slider knob at either end still counts
+        self.tip_slack = self.s(12.0);
+        self.tip_over(x, y0, w, y - y0, text, pic, over);
+        self.tip_slack = 0.0;
+    }
+
+    /// Gives a tooltip to everything drawn on the full width since `y0`.
+    pub fn tip_since(&mut self, y0: f32, text: &'static str) {
+        self.tip_since_pic(y0, text, 0);
+    }
+
+    pub fn tip_since_pic(&mut self, y0: f32, text: &'static str, pic: u8) {
+        self.tip_since_over(y0, text, pic, (0, 0));
+    }
+
+    /// Draws a tooltip under the option it belongs to (`at`, as x0, y0, x1, y1),
+    /// or above it when there's no room, kept inside `bounds`. A picture, when
+    /// given as (pixels, width, height), goes above the text.
+    pub fn draw_tip(&mut self, text: &str, alpha: f32, bounds: [f32; 4], at: [f32; 4], pic: Option<(&[u32], i32, i32)>) {
+        let sc = self.sc;
+        let (padx, pady) = (10.0 * sc, 8.0 * sc);
+        let pw = pic.map_or(0.0, |p| p.1 as f32);
+        let max_w = ((280.0 * sc).max(pw)).min(bounds[2] - bounds[0] - padx * 2.0 - 8.0 * sc) as i32;
+        let m = self.texts.wrapped(self.fonts, self.face, text, (12.0 * sc) as i32, FW_NORMAL, max_w, 6);
+        let (tw, th) = (m.w as f32, m.h as f32);
+        let ph = pic.map_or(0.0, |p| p.2 as f32 + 8.0 * sc);
+        let (w, h) = (tw.max(pw) + padx * 2.0, th + ph + pady * 2.0);
+        // the option's area includes the spacing under it, so the tooltip tucks into that
+        let gap = -2.0 * sc;
+        let mut y = at[3] + gap;
+        if y + h > bounds[3] - 4.0 * sc {
+            y = at[1] - h - gap;
+        }
+        let x = at[0].min(bounds[2] - w - 4.0 * sc).max(bounds[0] + 4.0 * sc);
+        let y = y.max(bounds[1] + 4.0 * sc);
+        let e = ease_out_cubic(clamp(alpha, 0.0, 1.0));
+        let a = (e * 255.0) as u32;
+        let y = y + (1.0 - e) * 4.0 * sc;
+        let tc = self.th.text;
+        let Some(cv) = self.cv.as_deref_mut() else { return };
+        cv.reset_clip();
+        cv.shadow(x, y + 4.0 * sc, w, h, 8.0 * sc, 0x60000000, a, 12.0 * sc);
+        cv.rrect(x, y, w, h, 8.0 * sc, 0xFF2D2E35, 0xFF2D2E35, a, 1.0);
+        cv.rrect_stroke(x, y, w, h, 8.0 * sc, 1.0 * sc, 0x26FFFFFF, 0x26FFFFFF, a);
+        if let Some((px, iw, ih)) = pic {
+            // centered across the tooltip, which may be wider because of its text
+            cv.blit(px, iw, ih, round(x + (w - iw as f32) / 2.0), y + pady, iw as f32, ih as f32, (e * 256.0) as u32);
+        }
+        let m = self.texts.wrapped(self.fonts, self.face, text, (12.0 * sc) as i32, FW_NORMAL, max_w, 6);
+        cv.mask(&m.a, m.w, m.h, (x + padx) as i32, (y + pady + ph) as i32, pm(tc, a));
     }
 
     pub fn separator(&mut self) {
