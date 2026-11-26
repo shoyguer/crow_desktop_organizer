@@ -53,7 +53,9 @@ pub struct SettingsState {
     pub picker: Option<(Pick, f32, f32, f32)>,
     pub name: Edit,
     pub hex: Edit,
-    /// Which text field has the keyboard: 0 none, 1 name, 2 hex.
+    /// Name patterns for shortcuts that move in from the desktop.
+    pub rules: Edit,
+    /// Which text field has the keyboard: 0 none, 1 name, 2 hex, 3 patterns.
     pub focus: u8,
     /// Values shown while a size slider is dragged (applied on release).
     pub preview: Option<(u32, f32)>,
@@ -63,6 +65,7 @@ pub struct PrefsState {
     pub page: usize,
     pub picker: Option<(Pick, f32, f32, f32)>,
     pub hex: Edit,
+    /// Which text field has the keyboard: 0 none, 2 hex, 3 language search.
     pub focus: u8,
     pub preview: Option<(u32, f32)>,
     pub lang: Dropdown,
@@ -117,9 +120,20 @@ pub struct Popup {
     pub modal: bool,
     pub cursor: usize,
     pub result: Option<Act>,
+    /// A finger scrolling the page or the language list.
+    pub pan: Option<Pan>,
+    /// Tooltip under the pointer and when the pointer came to rest on it.
+    pub tip: usize,
+    pub tip_t: f64,
+    /// The last tooltip picture, kept while the settings it shows don't change.
+    pub tip_pic: Option<(u64, Vec<u32>, i32, i32)>,
+    /// Tooltip of the option a held press started on (a slider being dragged).
+    pub tip_keep: usize,
 }
 
 pub const MARGIN: f32 = 18.0;
+/// How long the pointer rests on an option before its tooltip shows.
+const TIP_MS: f64 = 550.0;
 /// Height of the settings window title bar (logical px).
 pub const PREFS_BAR: f32 = 52.0;
 pub const PREFS_SIDE: f32 = 190.0;
@@ -186,6 +200,11 @@ impl Popup {
             modal: false,
             cursor: IDC_ARROW,
             result: None,
+            pan: None,
+            tip: 0,
+            tip_t: 0.0,
+            tip_pic: None,
+            tip_keep: 0,
         })
     }
     pub fn folder(&self) -> u32 {
@@ -205,6 +224,7 @@ impl Popup {
     }
     pub fn animating(&self) -> bool {
         (self.t < 1.0 && !self.closing) || (self.closing && self.t > 0.0) || self.anim.busy() || self.focus() != 0
+            || (self.tip != 0 && now_ms() - self.tip_t < TIP_MS + 200.0)
     }
     /// Top of the scrolling content, relative to the popup's content box.
     fn content_top(&self) -> f32 {
@@ -251,13 +271,16 @@ impl App {
         let mut entries: Vec<(Act, Ic, &'static str, bool)> = Vec::new();
         if let Some(j) = item {
             let custom = f.cfg.item_icon(&from_w(&f.items[j])).is_some();
+            let many = f.is_sel(j) && f.sel.len() > 1;
             entries.push((Act::Open, Ic::Open, tr("menu.open"), false));
-            entries.push((Act::Reveal, Ic::Folder, tr("menu.reveal"), false));
-            entries.push((Act::Sep, Ic::Plus, "", false));
-            entries.push((Act::RenameItem, Ic::Rename, tr("menu.rename"), false));
-            entries.push((Act::ItemIcon, Ic::Image, tr("menu.change_icon"), false));
-            if custom {
-                entries.push((Act::ItemIconReset, Ic::Reset, tr("menu.reset_icon"), false));
+            if !many {
+                entries.push((Act::Reveal, Ic::Folder, tr("menu.reveal"), false));
+                entries.push((Act::Sep, Ic::Plus, "", false));
+                entries.push((Act::RenameItem, Ic::Rename, tr("menu.rename"), false));
+                entries.push((Act::ItemIcon, Ic::Image, tr("menu.change_icon"), false));
+                if custom {
+                    entries.push((Act::ItemIconReset, Ic::Reset, tr("menu.reset_icon"), false));
+                }
             }
             entries.push((Act::Sep, Ic::Plus, "", false));
             entries.push((Act::Export, Ic::Out, tr("menu.to_desktop"), false));
@@ -304,6 +327,7 @@ impl App {
             picker: None,
             name: Edit::new(&to_w(&f.cfg.name), 80, false),
             hex: Edit::new(&[], 7, false),
+            rules: Edit::new(&to_w(&f.cfg.rules), 200, false),
             focus: 0,
             preview: None,
         };
@@ -346,7 +370,7 @@ impl App {
         let c = cursor();
         let wa = work_area(c);
         let sc = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
-        let st = PrefsState { page: 0, picker: None, hex: Edit::new(&[], 7, false), focus: 0, preview: None };
+        let st = PrefsState { page: 0, picker: None, hex: Edit::new(&[], 7, false), focus: 0, preview: None, lang: Dropdown::new() };
         let mut p = Popup::new(Kind::Prefs(st), sc);
         p.w = ((680.0 * sc) as i32).min(wa.right - wa.left - 40);
         p.h = ((560.0 * sc) as i32).min(wa.bottom - wa.top - 40);
@@ -464,7 +488,7 @@ impl App {
                 }
                 continue;
             }
-            if hover || p.focus() != 0 {
+            if hover || p.focus() != 0 || p.tip != 0 {
                 self.pass(s, true);
             } else {
                 self.present(s);
@@ -528,7 +552,10 @@ impl App {
         let top = m + p.content_top();
         let mut menu_result = None;
         let mut close_req = false;
-        let Popup { kind, anim, texts, icons, fonts, active, scroll, content_h, cursor, .. } = &mut *p;
+        let mut undo_req = false;
+        let fid = p.folder();
+        let keep = if p.inp.down { p.tip_keep } else { 0 };
+        let Popup { kind, anim, texts, icons, fonts, active, scroll, content_h, cursor, tip, tip_t, tip_pic, tip_keep, .. } = &mut *p;
         {
             let mut ui = Ui {
                 cv: cvo.as_mut(),
@@ -547,6 +574,15 @@ impl App {
                 cursor: IDC_ARROW,
                 view: (m, m + ph),
                 released_id: 0,
+                block: [0.0; 4],
+                tip: None,
+                tip_keep: keep,
+                hot_item: -1,
+                reset_on: false,
+                reset_hit: false,
+                tip_fixed: false,
+                dragging: false,
+                tip_slack: 0.0,
             };
             match kind {
                 Kind::Menu(spec) => {
@@ -564,11 +600,11 @@ impl App {
                     ui.y = top - *scroll;
                     let start = ui.y;
                     crate::settings::build(self, st, &mut ui);
-                    *content_h = ui.y - start + 8.0 * sc;
+                    *content_h = ui.y - start + 16.0 * sc;
                     scrollbar(&mut ui, *content_h, *scroll, top, bottom, m + pw - 6.0 * sc);
                 }
                 Kind::Prefs(st) => {
-                    close_req = crate::prefs::build(self, st, &mut ui, m, pw, ph, *scroll, content_h);
+                    close_req = crate::prefs::build(self, st, &mut ui, m, pw, ph, scroll, content_h);
                 }
                 Kind::Toast(st) => {
                     undo_req = toast_ui(&mut ui, st, m, pw, ph);
@@ -622,6 +658,7 @@ impl App {
         }
         if p.inp.released {
             p.active = 0;
+            p.tip_keep = 0;
         }
         p.inp.pressed = false;
         p.inp.released = false;
@@ -783,6 +820,14 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 let d = ((w >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                let (cx, cy) = (p.inp.mx + sc_m as f32, p.inp.my + sc_m as f32);
+                if let Kind::Prefs(st) = &mut p.kind {
+                    if st.lang.contains(cx, cy) {
+                        st.lang.scroll_by(-d * 64.0 * p.sc);
+                        self.pass(s, true);
+                        return Some(0);
+                    }
+                }
                 if !matches!(p.kind, Kind::Menu(_)) {
                     let view = p.h as f32 - p.content_top() - 6.0 * p.sc;
                     let max = (p.content_h - view).max(0.0);
@@ -812,6 +857,7 @@ impl App {
                     Kind::Settings(st) => match st.focus {
                         1 => st.name.on_char(w as u16),
                         2 => st.hex.on_char(w as u16),
+                        3 => st.rules.on_char(w as u16),
                         _ => Key::None,
                     },
                     Kind::Search(st) => {
@@ -894,6 +940,7 @@ impl App {
                 let r = match st.focus {
                     1 => st.name.on_key(vk, hwnd),
                     2 => st.hex.on_key(vk, hwnd),
+                    3 => st.rules.on_key(vk, hwnd),
                     _ => {
                         if vk == VK_ESCAPE {
                             self.close(s, true);
@@ -955,6 +1002,21 @@ impl App {
                         Key::Commit | Key::Cancel => st.focus = 0,
                         Key::Changed => self.text_changed(s),
                         _ => {}
+                    }
+                } else if st.lang.open {
+                    match vk {
+                        VK_ESCAPE => {
+                            st.lang.set_open(false);
+                            st.focus = 0;
+                        }
+                        VK_DOWN => st.lang.step(1),
+                        VK_UP => st.lang.step(-1),
+                        VK_RETURN => st.lang.enter = true,
+                        _ => {
+                            if matches!(st.lang.search.on_key(vk, hwnd), Key::Changed) {
+                                st.lang.searched();
+                            }
+                        }
                     }
                 } else if vk == VK_ESCAPE {
                     self.close(s, true);
