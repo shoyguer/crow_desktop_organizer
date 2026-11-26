@@ -6,6 +6,7 @@ use crate::edit::Edit;
 use crate::ffi::*;
 use crate::i18n::{self, tr};
 use crate::popup::*;
+use crate::preview;
 use crate::settings::PRESETS;
 use crate::uikit::*;
 use crate::util::*;
@@ -147,31 +148,96 @@ fn general(app: &mut App, st: &mut PrefsState, ui: &mut Ui, langs: &[(String, St
 
     ui.section(tr("prefs.system"));
     let mut auto_start = app.g.autostart;
+    let y0 = ui.y;
+    ui.reset_on = auto_start != d.autostart;
     if ui.toggle(1300, tr("prefs.startup"), &mut auto_start) {
         app.g.autostart = auto_start;
         crate::store::set_autostart(auto_start);
     }
+    ui.tip_since(y0, tr("tip.startup"));
+    if ui.reset() {
+        app.g.autostart = d.autostart;
+        crate::store::set_autostart(d.autostart);
+    }
     let mut dm = app.g.desktop_menu;
+    let y0 = ui.y;
+    ui.reset_on = dm != d.desktop_menu;
     if ui.toggle(1310, tr("prefs.desktop_menu"), &mut dm) {
         app.g.desktop_menu = dm;
         crate::store::set_desktop_menu(dm);
     }
+    ui.tip_since(y0, tr("tip.desktop_menu"));
+    if ui.reset() {
+        app.g.desktop_menu = d.desktop_menu;
+        crate::store::set_desktop_menu(d.desktop_menu);
+    }
     // updates come through the installer, so a portable copy doesn't offer it
     if crate::update::is_installed() {
         let mut cu = crate::update::enabled();
+        let y0 = ui.y;
+        ui.reset_on = !cu;
         if ui.toggle(1315, tr("prefs.check_updates"), &mut cu) {
             crate::update::set_enabled(cu);
         }
-    }
-    let mut top = app.g.on_top;
-    if ui.toggle(1320, tr("prefs.on_top"), &mut top) {
-        app.g.on_top = top;
-        app.relayout_all();
+        ui.tip_since(y0, tr("tip.check_updates"));
+        if ui.reset() {
+            crate::update::set_enabled(true);
+        }
     }
     let mut blur = app.g.blur;
+    let y0 = ui.y;
+    ui.reset_on = blur != d.blur;
     if ui.toggle(1330, tr("prefs.blur"), &mut blur) {
         app.g.blur = blur;
         app.render_all();
+    }
+    ui.tip_since(y0, tr("tip.blur"));
+    if ui.reset() {
+        app.g.blur = d.blur;
+        app.render_all();
+    }
+
+    if ui.section_reset(tr("prefs.search_title"), app.g.hotkey != d.hotkey) {
+        app.g.hotkey = d.hotkey;
+        app.hotkey_ok = app.set_hotkey();
+    }
+    let mut hk = app.g.hotkey as usize;
+    let y0 = ui.y;
+    if ui.segmented(1340, &[tr("prefs.off"), "Ctrl + Alt + Space", "Ctrl + Shift + Space"], &mut hk) {
+        app.g.hotkey = hk as u8;
+        app.hotkey_ok = app.set_hotkey();
+    }
+    ui.tip_since(y0, tr("prefs.search_help"));
+    if !app.hotkey_ok && app.g.hotkey != 0 {
+        let dc = ui.th.danger;
+        ui.paragraph(tr("prefs.hotkey_taken"), 12.5, dc);
+    }
+
+    ui.section(tr("prefs.backup"));
+    let half = (ui.w - ui.s(8.0)) / 2.0;
+    let x0 = ui.x;
+    ui.tip_rect(x0, ui.y, half, ui.s(34.0), tr("tip.backup_save"));
+    ui.tip_rect(x0 + half + ui.s(8.0), ui.y, half, ui.s(34.0), tr("tip.backup_load"));
+    let save = ui.button(1350, tr("prefs.backup_save"), Some(Ic::Out), 0, x0, half);
+    let load = ui.button(1360, tr("prefs.backup_load"), Some(Ic::Refresh), 0, x0 + half + ui.s(8.0), half);
+    ui.y += ui.s(34.0);
+    if save || load {
+        // the file dialog opens once this window is done drawing
+        unsafe { PostMessageW(app.msg, crate::app::WM_CROW_BACKUP, if save { 1 } else { 2 }, 0) };
+    }
+}
+
+/// The open language list, drawn over the page.
+fn lang_list(app: &mut App, st: &mut PrefsState, ui: &mut Ui, langs: &[(String, String)]) {
+    let sel = current_language(app, langs);
+    let items: Vec<(&str, &str)> = langs.iter().map(|l| (l.1.as_str(), l.0.as_str())).collect();
+    let font = ui.fonts.get(ui.face, (13.0 * ui.sc) as i32, FW_NORMAL);
+    if let Some(k) = ui.dropdown(1210, &mut st.lang, &items, sel, font, tr("prefs.search"), tr("prefs.no_match")) {
+        st.lang.set_open(false);
+        st.focus = 0;
+        if k != sel {
+            app.set_language(&langs[k].0);
+        }
     }
 }
 
@@ -234,9 +300,19 @@ pub fn hex_changed(app: &mut App) {
 }
 
 fn appearance(app: &mut App, st: &mut PrefsState, ui: &mut Ui) {
-    ui.section(tr("prefs.background"));
+    let d = crate::config::Global::default();
+    if ui.section_reset(tr("prefs.background"), app.g.bg & 0x00FF_FFFF != d.bg & 0x00FF_FFFF) {
+        st.picker = None;
+        apply(app, Pick::Background, d.bg);
+    }
     let bg = app.g.bg;
-    if let Some(c) = ui.swatches(1400, &BACKGROUNDS, bg, true) {
+    let y0 = ui.y;
+    let picked = ui.swatches(1400, &BACKGROUNDS, bg, true);
+    // the picture shows the color under the pointer
+    let hi = ui.hot_item;
+    let over = if hi >= 0 && (hi as usize) < BACKGROUNDS.len() { (preview::BG, BACKGROUNDS[hi as usize] as i64) } else { (preview::NONE, 0) };
+    ui.tip_since_over(y0, tr("tip.background"), preview::CARD, over);
+    if let Some(c) = picked {
         if c == 0 {
             toggle_picker(st, Pick::Background, bg | 0xFF00_0000);
         } else {
@@ -246,24 +322,52 @@ fn appearance(app: &mut App, st: &mut PrefsState, ui: &mut Ui) {
     }
     picker(app, st, ui, Pick::Background, bg | 0xFF00_0000);
     let op = round((app.g.bg >> 24) as f32 * 100.0 / 255.0);
+    let y0 = ui.y;
+    ui.reset_on = app.g.bg >> 24 != d.bg >> 24;
     if let Some(v) = ui.slider(1500, tr("prefs.opacity"), op, 40.0, 100.0, 1.0, "%") {
         let a = (v * 255.0 / 100.0 + 0.5) as u32;
         app.g.bg = (app.g.bg & 0x00FF_FFFF) | (a.min(255) << 24);
         app.render_all();
     }
+    ui.tip_since_pic(y0, tr("tip.opacity"), crate::preview::CARD);
+    if ui.reset() {
+        app.g.bg = (app.g.bg & 0x00FF_FFFF) | (d.bg & 0xFF00_0000);
+        app.render_all();
+    }
+    let y0 = ui.y;
+    ui.reset_on = app.g.radius != d.radius;
     if let Some(v) = ui.slider(1510, tr("prefs.radius"), app.g.radius as f32, 0.0, 28.0, 1.0, " px") {
         app.g.radius = v as i32;
         app.render_all();
     }
+    ui.tip_since_pic(y0, tr("tip.radius"), crate::preview::CARD);
+    if ui.reset() {
+        app.g.radius = d.radius;
+        app.render_all();
+    }
 
-    ui.section(tr("pop.header"));
+    if ui.section_reset(tr("pop.header"), app.g.header != d.header) {
+        app.g.header = d.header;
+        app.render_all();
+    }
     let mut hs = app.g.header as usize;
+    let y0 = ui.y;
     if ui.segmented(1520, &[tr("pop.header_tint"), tr("pop.header_band"), tr("pop.header_line"), tr("pop.header_none")], &mut hs) {
         app.g.header = hs as u8;
         app.render_all();
     }
+    let hi = ui.hot_item;
+    let over = if hi >= 0 { (preview::HEADER, hi as i64) } else { (preview::HEADER, app.g.header as i64) };
+    ui.tip_since_over(y0, tr("tip.header_all"), preview::CARD, over);
+    let y0 = ui.y;
+    ui.reset_on = app.g.header_strength != d.header_strength;
     if let Some(v) = ui.slider(1530, tr("prefs.header_strength"), app.g.header_strength as f32, 0.0, 100.0, 1.0, "%") {
         app.g.header_strength = v as i32;
+        app.render_all();
+    }
+    ui.tip_since_pic(y0, tr("tip.header_strength"), crate::preview::CARD);
+    if ui.reset() {
+        app.g.header_strength = d.header_strength;
         app.render_all();
     }
 
@@ -272,15 +376,41 @@ fn appearance(app: &mut App, st: &mut PrefsState, ui: &mut Ui) {
         Some((1540, v)) => v,
         _ => app.g.font_size as f32,
     };
+    let y0 = ui.y;
+    ui.reset_on = app.g.font_size != d.font_size;
     if let Some(v) = ui.slider(1540, tr("prefs.text_size"), shown, 9.0, 16.0, 1.0, " px") {
         st.preview = Some((1540, v));
+    }
+    // while dragging, the picture follows the value that is applied on release
+    let fv = match st.preview {
+        Some((1540, v)) => v,
+        _ => app.g.font_size as f32,
+    };
+    ui.tip_since_over(y0, tr("tip.text_size"), preview::CARD, (preview::FONT, fv as i64));
+    if ui.reset() {
+        st.preview = None;
+        app.g.font_size = d.font_size;
+        app.g.title_size = d.title_size;
+        app.relayout_all();
     }
     let shown_icon = match st.preview {
         Some((1550, v)) => v,
         _ => app.g.icon_size as f32,
     };
+    let y0 = ui.y;
+    ui.reset_on = app.g.icon_size != d.icon_size;
     if let Some(v) = ui.slider(1550, tr("pop.shortcut_icons"), shown_icon, 28.0, 96.0, 2.0, " px") {
         st.preview = Some((1550, v));
+    }
+    let iv = match st.preview {
+        Some((1550, v)) => v,
+        _ => app.g.icon_size as f32,
+    };
+    ui.tip_since_over(y0, tr("tip.icon_size"), preview::CARD, (preview::ICON, iv as i64));
+    if ui.reset() {
+        st.preview = None;
+        app.g.icon_size = d.icon_size;
+        app.relayout_all();
     }
     if ui.released_id == 1540 || ui.released_id == 1550 {
         if let Some((id, v)) = st.preview.take() {
@@ -294,36 +424,69 @@ fn appearance(app: &mut App, st: &mut PrefsState, ui: &mut Ui) {
         }
     }
     let mut sh = app.g.shadow;
+    let y0 = ui.y;
+    ui.reset_on = sh != d.shadow;
     if ui.toggle(1560, tr("prefs.shadow"), &mut sh) {
         app.g.shadow = sh;
+        app.render_all();
+    }
+    ui.tip_since_pic(y0, tr("tip.shadow"), crate::preview::CARD);
+    if ui.reset() {
+        app.g.shadow = d.shadow;
         app.render_all();
     }
 }
 
 fn animation(app: &mut App, ui: &mut Ui) {
+    let d = crate::config::Global::default();
+    let y0 = ui.y;
+    ui.reset_on = app.g.anim_ms != d.anim_ms;
     if let Some(v) = ui.slider(1600, tr("prefs.duration"), app.g.anim_ms as f32, 80.0, 500.0, 10.0, " ms") {
         app.g.anim_ms = v as u32;
     }
+    ui.tip_since(y0, tr("tip.duration"));
+    if ui.reset() {
+        app.g.anim_ms = d.anim_ms;
+    }
+    let y0 = ui.y;
+    ui.reset_on = app.g.hover_delay != d.hover_delay;
     if let Some(v) = ui.slider(1610, tr("prefs.open_after"), app.g.hover_delay as f32, 0.0, 600.0, 10.0, " ms") {
         app.g.hover_delay = v as u32;
     }
+    ui.tip_since(y0, tr("tip.open_after"));
+    if ui.reset() {
+        app.g.hover_delay = d.hover_delay;
+    }
+    let y0 = ui.y;
+    ui.reset_on = app.g.close_delay != d.close_delay;
     if let Some(v) = ui.slider(1620, tr("prefs.close_after"), app.g.close_delay as f32, 0.0, 1200.0, 20.0, " ms") {
         app.g.close_delay = v as u32;
+    }
+    ui.tip_since(y0, tr("tip.close_after"));
+    if ui.reset() {
+        app.g.close_delay = d.close_delay;
     }
 }
 
 fn defaults(app: &mut App, st: &mut PrefsState, ui: &mut Ui) {
-    let mc = ui.th.muted;
-    ui.paragraph(tr("prefs.new_hint"), 12.5, mc);
-    ui.section(tr("prefs.default_color"));
+    let d = crate::config::Global::default();
+    if ui.section_reset(tr("prefs.default_color"), app.g.def_color != d.def_color) {
+        app.g.def_color = d.def_color;
+        st.picker = None;
+    }
     let mut auto = app.g.def_color == 0;
+    let y0 = ui.y;
     if ui.toggle(1700, tr("prefs.color_auto"), &mut auto) {
         app.g.def_color = if auto { 0 } else { PRESETS[0] };
         st.picker = None;
     }
+    ui.tip_since(y0, tr("tip.color_auto"));
     if !auto {
         let c = app.g.def_color;
-        if let Some(n) = ui.swatches(1710, &PRESETS, c, true) {
+        let y0 = ui.y;
+        let picked = ui.swatches(1710, &PRESETS, c, true);
+        ui.tip_since(y0, tr("tip.def_color"));
+        if let Some(n) = picked {
             if n == 0 {
                 toggle_picker(st, Pick::DefaultColor, c);
             } else {
@@ -334,11 +497,75 @@ fn defaults(app: &mut App, st: &mut PrefsState, ui: &mut Ui) {
         picker(app, st, ui, Pick::DefaultColor, c);
     }
     ui.section(tr("pop.size"));
+    let y0 = ui.y;
+    ui.reset_on = app.g.def_size != d.def_size;
     if let Some(v) = ui.slider(1720, tr("prefs.default_folder_icon"), app.g.def_size as f32, 40.0, 128.0, 4.0, " px") {
         app.g.def_size = v as i32;
     }
-    if let Some(v) = ui.slider(1730, tr("prefs.default_columns"), app.g.def_columns as f32, 1.0, 10.0, 1.0, "") {
+    ui.tip_since(y0, tr("tip.def_icon"));
+    if ui.reset() {
+        app.g.def_size = d.def_size;
+    }
+    let y0 = ui.y;
+    ui.reset_on = app.g.def_columns != d.def_columns;
+    if let Some(v) = ui.slider(1730, tr("prefs.default_columns"), app.g.def_columns as f32, 1.0, 16.0, 1.0, "") {
         app.g.def_columns = v as i32;
+    }
+    ui.tip_since(y0, tr("tip.def_columns"));
+    if ui.reset() {
+        app.g.def_columns = d.def_columns;
+    }
+    let y0 = ui.y;
+    let label = if app.g.def_autofit { tr("pop.rows_scroll") } else { tr("pop.rows_visible") };
+    ui.reset_on = app.g.def_rows != d.def_rows;
+    if let Some(v) = ui.slider(1740, label, app.g.def_rows as f32, 1.0, 12.0, 1.0, "") {
+        app.g.def_rows = v as i32;
+    }
+    ui.tip_since(y0, tr("tip.def_rows"));
+    if ui.reset() {
+        app.g.def_rows = d.def_rows;
+    }
+    let mut af = app.g.def_autofit;
+    let y0 = ui.y;
+    ui.reset_on = af != d.def_autofit;
+    if ui.toggle(1750, tr("pop.autofit"), &mut af) {
+        app.g.def_autofit = af;
+    }
+    ui.tip_since(y0, tr("tip.def_autofit"));
+    if ui.reset() {
+        app.g.def_autofit = d.def_autofit;
+    }
+    ui.space(8.0);
+    let y0 = ui.y;
+    ui.reset_on = app.g.def_panel_rows != d.def_panel_rows;
+    if let Some(v) = ui.slider(1760, tr("prefs.default_panel_rows"), app.g.def_panel_rows as f32, 1.0, 12.0, 1.0, "") {
+        app.g.def_panel_rows = v as i32;
+    }
+    ui.tip_since(y0, tr("tip.def_panel_rows"));
+    if ui.reset() {
+        app.g.def_panel_rows = d.def_panel_rows;
+    }
+
+    ui.section(tr("pop.behavior"));
+    let mut lab = app.g.def_label;
+    let y0 = ui.y;
+    ui.reset_on = lab != d.def_label;
+    if ui.toggle(1770, tr("pop.show_label"), &mut lab) {
+        app.g.def_label = lab;
+    }
+    ui.tip_since(y0, tr("tip.def_label"));
+    if ui.reset() {
+        app.g.def_label = d.def_label;
+    }
+    let mut lock = app.g.def_locked;
+    let y0 = ui.y;
+    ui.reset_on = lock != d.def_locked;
+    if ui.toggle(1780, tr("pop.lock"), &mut lock) {
+        app.g.def_locked = lock;
+    }
+    ui.tip_since(y0, tr("tip.def_lock"));
+    if ui.reset() {
+        app.g.def_locked = d.def_locked;
     }
 }
 
@@ -364,11 +591,16 @@ fn about(app: &mut App, ui: &mut Ui) {
     let half = (ui.w - ui.s(8.0)) / 2.0;
     let x0 = ui.x;
     let x1 = x0 + half + ui.s(8.0);
+    let bh = ui.s(34.0);
+    ui.tip_rect(x0, ui.y, half, bh, tr("tip.project_page"));
+    ui.tip_rect(x1, ui.y, half, bh, tr("tip.edit_ini"));
     let site = ui.button(1890, tr("prefs.project_page"), Some(Ic::GitHub), 0, x0, half);
     let ini = ui.button(1900, tr("prefs.edit_ini"), Some(Ic::File), 0, x1, half);
     ui.y += ui.s(42.0);
     use crate::update::{CHECKING, FAILED, FOUND, LATEST};
     let checking = app.update_state == CHECKING;
+    ui.tip_rect(x0, ui.y, half, bh, tr("tip.check_now"));
+    ui.tip_rect(x1, ui.y, half, bh, tr("tip.quit"));
     let check = ui.button(1920, tr(if checking { "prefs.checking" } else { "prefs.check_now" }), Some(Ic::Refresh), 0, x0, half);
     let quit = ui.button(1910, tr("prefs.quit"), Some(Ic::Power), 2, x1, half);
     ui.y += ui.s(34.0);
