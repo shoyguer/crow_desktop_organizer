@@ -493,6 +493,45 @@ impl<'a> Ui<'a> {
         self.y += self.s(h);
     }
 
+    /// Whether the pointer is inside (x, y, w, h).
+    fn over(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let i = self.inp;
+        i.inside && i.mx >= x && i.mx < x + w && i.my >= y && i.my < y + h && i.my >= self.view.0 && i.my < self.view.1
+    }
+
+    /// The small button that puts one option back to its default. Returns true when clicked.
+    pub fn reset_button(&mut self, id: u32, x: f32, y: f32) -> bool {
+        let bs = self.s(24.0);
+        let clicked = self.icon_button(id ^ 0x0040_0000, Ic::Refresh, x, y, bs);
+        if self.over(x, y, bs, bs) && !self.inp.down {
+            self.tip = Some((crate::i18n::tr("tip.reset"), [x, y, x + bs, y + bs], 0, (0, 0)));
+            self.tip_fixed = true;
+        }
+        clicked
+    }
+
+    /// Takes the click of the last reset button.
+    pub fn reset(&mut self) -> bool {
+        core::mem::take(&mut self.reset_hit)
+    }
+
+    /// A section title with a reset button at its right end when `changed` is set.
+    /// Returns true when that button was clicked.
+    pub fn section_reset(&mut self, title: &str, changed: bool) -> bool {
+        self.y += self.s(14.0);
+        let (x, y, w) = (self.x, self.y, self.w);
+        let c = self.th.muted;
+        self.text(title, x, y, 11.5, FW_SEMIBOLD, c, false);
+        let mut hit = false;
+        if changed {
+            let bs = self.s(24.0);
+            let id = (fnv(0, title.as_bytes()) as u32) | 0x0080_0000;
+            hit = self.reset_button(id, x + w - bs, y - self.s(6.0));
+        }
+        self.y += self.s(22.0);
+        hit
+    }
+
     pub fn section(&mut self, title: &str) {
         self.y += self.s(14.0);
         let x = self.x;
@@ -500,6 +539,20 @@ impl<'a> Ui<'a> {
         let c = self.th.muted;
         self.text(title, x, y, 11.5, FW_SEMIBOLD, c, false);
         self.y += self.s(22.0);
+    }
+
+    /// A label with a reset button at its right end when `changed` is set.
+    pub fn label_reset(&mut self, s: &str, changed: bool) -> bool {
+        let (x, y, w) = (self.x, self.y, self.w);
+        let c = self.th.text;
+        self.text(s, x, y, 13.0, FW_NORMAL, c, false);
+        let mut hit = false;
+        if changed {
+            let bs = self.s(24.0);
+            hit = self.reset_button((fnv(0, s.as_bytes()) as u32) | 0x0080_0000, x + w - bs, y - self.s(5.0));
+        }
+        self.y += self.s(22.0);
+        hit
     }
 
     /// Plain label on its own line.
@@ -550,15 +603,24 @@ impl<'a> Ui<'a> {
     pub fn toggle(&mut self, id: u32, label: &str, val: &mut bool) -> bool {
         let h = self.s(34.0);
         let (x, y, w) = (self.x, self.y, self.w);
-        let (hot, clicked) = self.interact(id, x, y, w, h);
+        let (mut hot, mut clicked) = self.interact(id, x, y, w, h);
+        let (tw, th) = (self.s(38.0), self.s(22.0));
+        let tx = x + w - tw;
+        let ty = y + (h - th) / 2.0;
+        if core::mem::take(&mut self.reset_on) {
+            let bs = self.s(24.0);
+            let (bx, by) = (tx - self.s(10.0) - bs, y + (h - bs) / 2.0);
+            if self.over(bx, by, bs, bs) {
+                hot = false;
+                clicked = false;
+            }
+            self.reset_hit = self.reset_button(id, bx, by);
+        }
         if clicked {
             *val = !*val;
         }
         let c = self.th.text;
         self.text_mid(label, x, y, h, 13.0, FW_NORMAL, c, false);
-        let (tw, th) = (self.s(38.0), self.s(22.0));
-        let tx = x + w - tw;
-        let ty = y + (h - th) / 2.0;
         let k = self.anim.get(id, if *val { 1.0 } else { 0.0 });
         let track = mix(self.th.track, self.th.accent, k);
         self.fill(tx, ty, tw, th, th / 2.0, track, 1.0);
@@ -580,7 +642,11 @@ impl<'a> Ui<'a> {
         let m = self.th.muted;
         self.text(label, x, y, 13.0, FW_NORMAL, c, false);
         let vs = fmt_num(round(val) as i32, unit);
-        self.text(&vs, x + w, y, 12.5, FW_NORMAL, m, true);
+        let vw = self.text(&vs, x + w, y, 12.5, FW_NORMAL, m, true);
+        if core::mem::take(&mut self.reset_on) {
+            let bs = self.s(24.0);
+            self.reset_hit = self.reset_button(id, x + w - vw - self.s(6.0) - bs, y - self.s(5.0));
+        }
         let ty = y + self.s(22.0);
         let th = self.s(22.0);
         // the knob hangs past both ends of the track, so its whole width can be grabbed
