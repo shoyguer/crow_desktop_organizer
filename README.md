@@ -25,6 +25,12 @@ Prefer no installer? Download `CrowDO-portable.exe` and run it from anywhere. To
 - Customizable folders and panels that can be used to store multiple shortcuts and organize your desktop
 - Smoothly animated (also customizable)
 - Customizable icons
+- Resize folders and panels from any corner
+- Search every shortcut from anywhere with Ctrl + Alt + Space
+- Folders can pick up new desktop shortcuts on their own, by name or type
+- Select several shortcuts at once, and undo deletes and moves
+- Back up your whole layout in one file and restore it on any PC
+- Every option explains itself, and the look options show a preview
 - SUPER small footprint on your computer
 - Did I say it is customizable?
 - Available in:
@@ -41,11 +47,22 @@ Prefer no installer? Download `CrowDO-portable.exe` and run it from anywhere. To
   <img src="docs/menu.png" alt="Context menu" width="300">
 </p>
 
+## Using it
+
+- Point at a folder to open it. Panels stay open on the desktop.
+- Drag shortcuts from the desktop or from Explorer onto a folder to put them in.
+- Click a shortcut to select it, double click to open it. Ctrl and Shift select several, like on the desktop.
+- With a folder open, start typing to filter it. The arrow keys, Enter, Delete and F2 work as you'd expect.
+- Drag any corner of an open folder or panel to change its columns and rows.
+- Deleted or moved something by mistake? Click Undo on the notice at the bottom of the screen, or press Ctrl+Z.
+- Press Ctrl+Alt+Space anywhere to search every shortcut in every folder.
+- Right-click a folder for its menu, or use the gear button for its settings.
+
 ## Footprint
 
 | | |
 |---|---|
-| CrowDO.exe | about 300 KB |
+| CrowDO.exe | about 400 KB |
 | Memory when idle | about 100 KB |
 | CPU when idle | 0% |
 
