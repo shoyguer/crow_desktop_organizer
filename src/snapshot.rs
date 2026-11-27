@@ -53,6 +53,10 @@ fn headless() -> Option<&'static mut App> {
         pc: store::computer_name(),
         popup: None,
         prefs: None,
+        toast: None,
+        undo: None,
+        desk_known: None,
+        hotkey_ok: true,
         pending_drop: None,
         trimmed: false,
     }));
@@ -217,12 +221,12 @@ pub fn run(out: &[u16]) -> bool {
             save(cv, out, "10-panel.png");
         }
         // the same panel with the pointer near the resize corner
-        a.wins[k].grip_near = true;
+        a.wins[k].grip_near = 3;
         a.wins[k].draw(&a.g, &mut a.fonts);
         if let Some(cv) = a.wins[k].frame() {
             save(cv, out, "10-panel-grip.png");
         }
-        a.wins[k].grip_near = false;
+        a.wins[k].grip_near = -1;
         {
             let f = &mut a.wins[k];
             f.cfg.collapsed = true;
@@ -232,6 +236,178 @@ pub fn run(out: &[u16]) -> bool {
         a.wins[k].draw(&a.g, &mut a.fonts);
         if let Some(cv) = a.wins[k].frame() {
             save(cv, out, "11-panel-rolled.png");
+        }
+    }
+
+    // 12. the language dropdown, open and then searched
+    for (name, query) in [("12-lang.png", ""), ("12-lang-search.png", "ru")] {
+        let mut p = a.make_prefs();
+        if let Kind::Prefs(s) = &mut p.kind {
+            s.lang.set_open(true);
+            s.lang.search = Edit::new(&to_w(query), 40, false);
+            s.focus = 3;
+        }
+        p.t = 1.0;
+        a.prefs = Some(p);
+        a.pass(Slot::Prefs, false);
+        a.pass(Slot::Prefs, true);
+        if let Some(p) = a.prefs.take() {
+            if let Some(cv) = p.cv.as_ref() {
+                save(cv, out, name);
+            }
+        }
+    }
+
+    // 13. resizing the open folder from its corner, then the band header and the scrollbar
+    {
+        let f = &mut a.wins[i];
+        f.gear_on = false;
+        f.gear_a = 0.0;
+        f.hover = -1;
+        let r = f.panel;
+        f.drag = crate::folder::Drag::Resize(3, POINT { x: r.right, y: r.bottom }, r);
+        f.cfg.columns = 5;
+        f.cfg.rows = 3;
+        f.grid_a = 1.0;
+        f.place(&a.g);
+        f.aw = 0.0;
+        f.place(&a.g);
+    }
+    a.wins[i].draw(&a.g, &mut a.fonts);
+    if let Some(cv) = a.wins[i].frame() {
+        save(cv, out, "13-resize.png");
+    }
+    {
+        let f = &mut a.wins[i];
+        f.drag = crate::folder::Drag::None;
+        f.grid_a = 0.0;
+        f.cfg.header = Some(1);
+        f.cfg.rows = 1;
+        f.cfg.columns = 1;
+        f.scroll = 0.4;
+        f.sb_a = 1.0;
+        f.aw = 0.0;
+        f.place(&a.g);
+    }
+    a.wins[i].draw(&a.g, &mut a.fonts);
+    if let Some(cv) = a.wins[i].frame() {
+        save(cv, out, "14-band-scroll.png");
+    }
+
+    // 15. a panel with two shortcuts selected, then filtered by typing
+    if let Some(k) = a.wins.iter().position(|w| w.cfg.mode == Mode::Panel && w.items.len() > 2) {
+        {
+            let f = &mut a.wins[k];
+            f.cfg.collapsed = false;
+            f.roll = 1.0;
+            f.select_only(0);
+            f.toggle_sel(2);
+            f.place(&a.g);
+        }
+        a.wins[k].draw(&a.g, &mut a.fonts);
+        if let Some(cv) = a.wins[k].frame() {
+            save(cv, out, "15-select.png");
+        }
+        {
+            let f = &mut a.wins[k];
+            f.filter = to_w("o");
+            f.refilter();
+            f.sel.clear();
+            let j = f.at_slot(0);
+            f.select_only(j);
+            f.place(&a.g);
+        }
+        a.wins[k].draw(&a.g, &mut a.fonts);
+        if let Some(cv) = a.wins[k].frame() {
+            save(cv, out, "16-filter.png");
+        }
+        a.wins[k].filter.clear();
+        a.wins[k].refilter();
+    }
+
+    // 17. the undo notice
+    {
+        let sc = a.wins[i].sc;
+        let mut p = crate::popup::Popup::new(Kind::Toast(crate::popup::ToastState { text: crate::undo::say_n("toast.deleted_one", "toast.deleted_many", 3), undo: true }), sc);
+        p.w = (380.0 * sc) as i32;
+        p.h = (52.0 * sc) as i32;
+        p.t = 1.0;
+        a.toast = Some(p);
+        a.pass(Slot::Toast, true);
+        if let Some(p) = a.toast.take() {
+            if let Some(cv) = p.cv.as_ref() {
+                save(cv, out, "17-toast.png");
+            }
+        }
+    }
+
+    // 18. search over every folder, empty and then with a query
+    for (name, q) in [("18-search.png", ""), ("18-search-query.png", "st")] {
+        let mut p = a.make_search();
+        if let Kind::Search(s) = &mut p.kind {
+            s.query = Edit::new(&to_w(q), 60, false);
+        }
+        p.t = 1.0;
+        a.popup = Some(p);
+        a.popup_pass(false);
+        a.popup_pass(true);
+        if let Some(p) = a.popup.take() {
+            if let Some(cv) = p.cv.as_ref() {
+                save(cv, out, name);
+            }
+        }
+    }
+
+    // 19. the lower part of the folder popover and of the general settings
+    {
+        a.wins[i].cfg.rules = alloc::string::String::from("*.url, steam");
+        let mut p = a.make_settings(i);
+        p.scroll = 10000.0;
+        p.t = 1.0;
+        a.popup = Some(p);
+        a.popup_pass(false);
+        a.popup_pass(true);
+        if let Some(p) = a.popup.take() {
+            if let Some(cv) = p.cv.as_ref() {
+                save(cv, out, "19-settings-bottom.png");
+            }
+        }
+        let mut p = a.make_prefs();
+        p.scroll = 330.0 * p.sc;
+        p.t = 1.0;
+        a.prefs = Some(p);
+        a.pass(Slot::Prefs, false);
+        a.pass(Slot::Prefs, true);
+        if let Some(p) = a.prefs.take() {
+            if let Some(cv) = p.cv.as_ref() {
+                save(cv, out, "19-prefs-bottom.png");
+            }
+        }
+    }
+
+    // 20. a tooltip, and the about page asked to open far down (it must start at its top)
+    for (name, page, scroll, at) in [("20-tooltip.png", 0usize, 0.0f32, Some((300.0f32, 270.0f32))), ("21-about.png", 4, 900.0, None), ("22-tip-card.png", 1, 0.0, Some((330.0, 151.0))), ("23-tip-headers.png", 1, 0.0, Some((491.0, 334.0))), ("24-new-folders.png", 3, 0.0, None)] {
+        let mut p = a.make_prefs();
+        if let Kind::Prefs(s) = &mut p.kind {
+            s.page = page;
+        }
+        p.scroll = scroll * p.sc;
+        p.t = 1.0;
+        if let Some((x, y)) = at {
+            p.inp.inside = true;
+            p.inp.mx = x * p.sc;
+            p.inp.my = y * p.sc;
+        }
+        a.prefs = Some(p);
+        a.pass(Slot::Prefs, true);
+        if let Some(p) = a.prefs.as_mut() {
+            p.tip_t -= 5000.0;
+        }
+        a.pass(Slot::Prefs, true);
+        if let Some(p) = a.prefs.take() {
+            if let Some(cv) = p.cv.as_ref() {
+                save(cv, out, name);
+            }
         }
     }
     true
@@ -367,8 +543,8 @@ pub fn demo(out: &[u16]) -> bool {
             f.gear_on = matches!(h, Hit::Header | Hit::Title | Hit::Gear | Hit::Chevron);
             f.gear_hot = h == Hit::Gear;
             f.chev_hot = h == Hit::Chevron;
-            f.grip_hot = h == Hit::Grip;
-            f.grip_near = f.mouse_in && f.near_grip(&a.g, pt);
+            f.grip_hot = matches!(h, Hit::Grip(_));
+            f.grip_near = if f.mouse_in { f.near_grip(pt) } else { -1 };
             if f.cfg.mode == Mode::Hover {
                 // hover intent: open once the pointer rests on the icon, close
                 // a moment after it leaves
